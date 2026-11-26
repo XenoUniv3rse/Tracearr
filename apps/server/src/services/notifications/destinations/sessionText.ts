@@ -1,4 +1,10 @@
-import { formatEpisodeLabel, type PlaybackDecision, playbackDecision } from '@tracearr/shared';
+import {
+  formatEpisodeLabel,
+  namesShow,
+  type NonMainProfile,
+  type PlaybackDecision,
+  playbackDecision,
+} from '@tracearr/shared';
 import type { ActiveSession } from '../types.js';
 
 export function formatDuration(ms: number): string {
@@ -22,7 +28,7 @@ export function getMediaDisplay(session: ActiveSession): {
   title: string;
   subtitle: string | null;
 } {
-  if (session.mediaType === 'episode' && session.grandparentTitle) {
+  if (namesShow(session)) {
     const episodeInfo =
       formatEpisodeLabel(session.seasonNumber, session.episodeNumber, { spaced: true }) ?? '';
     return {
@@ -49,4 +55,9 @@ export function getPlaybackType(session: ActiveSession): string {
 
 export function getUserDisplayName(session: ActiveSession): string {
   return session.user.identityName ?? session.user.username;
+}
+
+/** A removed profile keeps its last name here: notification text carries no marker for it. */
+export function nameWithProfile(name: string, profile: NonMainProfile | undefined): string {
+  return profile ? `${name} (${profile.name})` : name;
 }

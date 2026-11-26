@@ -8,7 +8,10 @@ import type {
   MediaRequestEntry,
   MediaRequestMediaType,
   MediaRequestStatus,
+  NonMainProfile,
   RequestSeason,
+  RequestServiceType,
+  ServerType,
   UserRequestEntry,
   UserRequestsResponse,
   WatchedState,
@@ -16,10 +19,12 @@ import type {
 import { db } from '../../db/client.js';
 import { scopedServerFragment, seesServerActivity, type Scope } from '../../lib/scope.js';
 import { uuidArraySql } from '../../utils/sqlArrays.js';
+import { personPictureJoinSql } from '../../utils/representativeAccount.js';
 import { buildMultiServerFragment } from '../../utils/serverFiltering.js';
 import { buildPosterOrderFragment } from '../../routes/library/catalog.js';
 import { buildPosterUrl } from '../imageProxy.js';
 import { getSetting } from '../settings.js';
+import { readCurrentProfiles } from '../profiles.js';
 import {
   UNWATCHED_LENSES,
   watchedStatesFor,
@@ -56,21 +61,27 @@ interface RequestBaseRow {
   seasons: RequestSeason[] | null;
   is_4k: boolean;
   is_auto_request: boolean;
+  profile_id: string | null;
   lens_user_id: string | null;
 }
 
 interface MediaRequestSqlRow extends RequestBaseRow {
+  service_type: RequestServiceType;
+  server_type: ServerType;
   remote_username: string;
   server_user_id: string | null;
   user_server_id: string | null;
   username: string | null;
   identity_name: string | null;
   thumb: string | null;
+  thumb_server_id: string | null;
 }
 
 interface UserRequestSqlRow extends RequestBaseRow {
+  service_id: string;
   title: string | null;
   year: number | null;
+  poster_path: string | null;
   poster_server_id: string | null;
   poster_thumb_path: string | null;
 }
@@ -101,6 +112,17 @@ function toLensRow(row: RequestBaseRow): WatchedLensRow {
     lensUserId: row.lens_user_id,
     seasons: row.seasons,
   };
+}
+
+/** One read of the rows' profiles, answering each row's profile when it is not the account's main one */
+async function nonMainProfiles(
+  rows: RequestBaseRow[]
+): Promise<(row: RequestBaseRow) => NonMainProfile | undefined> {
+  const profiles = await readCurrentProfiles(
+    db,
+    rows.map((row) => row.profile_id)
+  );
+  return (row) => (row.profile_id ? profiles.get(row.profile_id)?.nonMainProfile : undefined);
 }
 
 // Without server activity a member sees whether they watched what they asked for, never
@@ -162,26 +184,37 @@ export async function listMediaRequests(args: ListMediaRequestsArgs): Promise<Me
       mr.seasons,
       mr.is_4k,
       mr.is_auto_request,
+      rs.type AS service_type,
+      sv.type AS server_type,
+      mr.profile_id,
       mr.remote_username,
       mr.server_user_id,
       su.user_id AS lens_user_id,
       su.server_id AS user_server_id,
       su.username,
-      u.name AS identity_name,
-      COALESCE(u.thumbnail, su.thumb_url) AS thumb
+      COALESCE(u.name, u.username) AS identity_name,
+      u.thumbnail AS thumb,
+      pic.server_id AS thumb_server_id
     FROM media_requests mr
     JOIN request_services rs ON rs.id = mr.service_id
+    JOIN servers sv ON sv.id = rs.server_id
     LEFT JOIN server_users su ON su.id = mr.server_user_id
     LEFT JOIN users u ON u.id = su.user_id
+    ${personPictureJoinSql()}
     WHERE ${scopeFilter(scope)} ${authFragment}
     ORDER BY mr.requested_at, mr.id
   `);
 
   const rows = result.rows as unknown as MediaRequestSqlRow[];
-  const states = await watchedStatesFor(rows.map(toLensRow), serverIds);
+  const [states, profileOf] = await Promise.all([
+    watchedStatesFor(rows.map(toLensRow), serverIds),
+    nonMainProfiles(rows),
+  ]);
 
   return rows.map((row) => ({
     ...baseEntry(row, states.get(row.id) ?? UNWATCHED_LENSES, showOthers),
+    serviceType: row.service_type,
+    serverType: row.server_type,
     requester: row.server_user_id
       ? {
           serverUserId: row.server_user_id,
@@ -190,6 +223,7 @@ export async function listMediaRequests(args: ListMediaRequestsArgs): Promise<Me
           username: row.username,
           identityName: row.identity_name,
           thumb: row.thumb,
+          thumbServerId: row.thumb_server_id,
         }
       : {
           serverUserId: null,
@@ -198,7 +232,9 @@ export async function listMediaRequests(args: ListMediaRequestsArgs): Promise<Me
           username: row.remote_username,
           identityName: null,
           thumb: null,
+          thumbServerId: null,
         },
+    nonMainProfile: profileOf(row),
   }));
 }
 
@@ -227,8 +263,10 @@ export async function listUserRequests(args: ListUserRequestsArgs): Promise<User
         rs.server_id,
         mr.media_id,
         mr.media_type,
+        mr.service_id,
         mr.title,
         mr.year,
+        mr.poster_path,
         mr.status,
         mr.requested_at,
         mr.available_at,
@@ -236,6 +274,7 @@ export async function listUserRequests(args: ListUserRequestsArgs): Promise<User
         mr.seasons,
         mr.is_4k,
         mr.is_auto_request,
+        mr.profile_id,
         su.user_id AS lens_user_id,
         poster.server_id AS poster_server_id,
         poster.thumb_path AS poster_thumb_path
@@ -300,10 +339,13 @@ export async function listUserRequests(args: ListUserRequestsArgs): Promise<User
 
   const pageLensRows = rows.map(toLensRow);
   const completedIds = new Set(completed.map((row) => row.id));
-  const states = await watchedStatesFor(
-    [...completed, ...pageLensRows.filter((row) => !completedIds.has(row.id))],
-    serverIds
-  );
+  const [states, profileOf] = await Promise.all([
+    watchedStatesFor(
+      [...completed, ...pageLensRows.filter((row) => !completedIds.has(row.id))],
+      serverIds
+    ),
+    nonMainProfiles(rows),
+  ]);
 
   const summaryRow = (summaryResult.rows as unknown as UserSummarySqlRow[])[0];
   const decided = summaryRow?.decided ?? 0;
@@ -324,8 +366,11 @@ export async function listUserRequests(args: ListUserRequestsArgs): Promise<User
       title: row.title,
       year: row.year,
       mediaType: row.media_type,
-      posterUrl: buildPosterUrl(row.poster_server_id, row.poster_thumb_path),
+      posterUrl:
+        buildPosterUrl(row.poster_server_id, row.poster_thumb_path) ??
+        buildPosterUrl(row.service_id, row.poster_path),
     },
+    nonMainProfile: profileOf(row),
   }));
 
   return { data, total: summary.total, page, pageSize, summary };

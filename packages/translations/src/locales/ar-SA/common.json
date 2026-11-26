@@ -17,6 +17,7 @@
     "signOut": "تسجيل الخروج",
     "continue": "متابعة",
     "back": "الرجوع",
+    "skip": "",
     "next": "التالي",
     "acknowledge": "اعتراف",
     "dismiss": "رفض",
@@ -161,7 +162,10 @@
     "viewers": "",
     "watchHours": "",
     "completion": "",
-    "serverLegend": ""
+    "serverLegend": "",
+    "profile": "",
+    "profiles": "",
+    "profileRemoved": ""
   },
   "search": {
     "searchUsers": "البحث عن المستخدمين...",

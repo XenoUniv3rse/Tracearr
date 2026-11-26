@@ -17,6 +17,7 @@
     "signOut": "Logga ut",
     "continue": "Fortsätt",
     "back": "Tillbaka",
+    "skip": "",
     "next": "Nästa",
     "acknowledge": "Bekräfta",
     "dismiss": "Avfärda",
@@ -161,7 +162,10 @@
     "viewers": "",
     "watchHours": "",
     "completion": "",
-    "serverLegend": ""
+    "serverLegend": "",
+    "profile": "",
+    "profiles": "",
+    "profileRemoved": ""
   },
   "search": {
     "searchUsers": "Sök användare...",

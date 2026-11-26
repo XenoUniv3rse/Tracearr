@@ -64,6 +64,7 @@ import { excludeUncountableSessions } from '../../jobs/poller/utils.js';
 import { gracePeriodSessionIds } from '../../jobs/poller/processor.js';
 import { buildRuleContextSessions } from './events/contextAssembly.js';
 import { terminateSession } from '../termination.js';
+import { stopRefusal } from '../mediaServer/byServerType.js';
 import { automationsLogger } from '../../utils/logger.js';
 import { isLocalSession } from '../../db/sessions/rules.js';
 import { evaluateRulesAsync } from './engine.js';
@@ -74,7 +75,9 @@ export type ReverifyOutcome =
   | 'skipped_already_stopped'
   | 'skipped_rule_gone'
   | 'skipped_condition_cleared'
-  | 'failed';
+  | 'failed'
+  /** The server's key may not stop streams: recorded once with the reason, never retried */
+  | 'refused';
 
 export interface ReverifyKillConditionParams {
   /** Session whose match produced this kill. The evaluation context (session,
@@ -112,6 +115,14 @@ export interface ReverifyKillConditionResult {
   skipReason?: string;
 }
 
+/** A session with its server and account, in the shape the engine evaluates */
+async function readContextSession(id: string, startedAt: string | undefined) {
+  const found = await readSessionRow(id, startedAt, (where) =>
+    db.query.sessions.findFirst({ where, with: { server: true, serverUser: true } })
+  );
+  return found && { ...found, isLocal: isLocalSession(found) };
+}
+
 /**
  * Re-verify a kill_stream match at fire time and terminate if it still holds.
  * Ownership of the actual termination call lives here rather than in the
@@ -135,14 +146,10 @@ export async function reverifyKillCondition(
 
   // The TARGET decides the already-stopped short-circuit and is the session we
   // actually terminate.
-  const targetFound = await readSessionRow(targetSessionId, targetStartedAt, (where) =>
-    db.query.sessions.findFirst({ where, with: { server: true, serverUser: true } })
-  );
-
-  if (!targetFound) {
+  const targetRow = await readContextSession(targetSessionId, targetStartedAt);
+  if (!targetRow) {
     return { outcome: 'skipped_already_stopped' };
   }
-  const targetRow = { ...targetFound, isLocal: isLocalSession(targetFound) };
 
   if (targetRow.server.historicalAt) {
     return { outcome: 'skipped_condition_cleared', skipReason: 'server_historical' };
@@ -187,10 +194,7 @@ export async function reverifyKillCondition(
   // self-abort every time.
   let contextSession = targetRow;
   if (triggeringSessionId !== targetSessionId) {
-    const triggerFound = await readSessionRow(triggeringSessionId, triggeringStartedAt, (where) =>
-      db.query.sessions.findFirst({ where, with: { server: true, serverUser: true } })
-    );
-    const triggerRow = triggerFound && { ...triggerFound, isLocal: isLocalSession(triggerFound) };
+    const triggerRow = await readContextSession(triggeringSessionId, triggeringStartedAt);
 
     if (triggerRow && !triggerRow.stoppedAt) {
       contextSession = triggerRow;
@@ -351,6 +355,21 @@ export async function reverifyKillCondition(
 
   if (!matched) {
     return { outcome: 'skipped_condition_cleared' };
+  }
+
+  // A refusal does not change between attempts. The termination service writes its one failed
+  // log row without asking the server, and the outcome keeps the queue from retrying.
+  const refusal = stopRefusal(targetRow);
+  if (refusal) {
+    await terminateSession({
+      sessionId: targetSessionId,
+      sessionStartedAt: targetRow.startedAt,
+      trigger: 'rule',
+      ruleId,
+      violationId: violationId ?? undefined,
+      reason: message,
+    });
+    return { outcome: 'refused', error: refusal };
   }
 
   try {

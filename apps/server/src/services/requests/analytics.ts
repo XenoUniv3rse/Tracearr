@@ -11,6 +11,8 @@ import { db } from '../../db/client.js';
 import { buildMultiServerFragment } from '../../utils/serverFiltering.js';
 import { type Scope, scopedServerFragment } from '../../lib/scope.js';
 import { uuidArraySql } from '../../utils/sqlArrays.js';
+import { personPictureJoinSql } from '../../utils/representativeAccount.js';
+import { readCurrentProfiles } from '../profiles.js';
 
 export interface RequestsAnalyticsData {
   funnel: RequestsFunnel;
@@ -32,12 +34,14 @@ interface AnalyticsSqlRow {
   available_at: Date | string | null;
   seasons: RequestSeason[] | null;
   lens_user_id: string | null;
+  profile_id: string | null;
   remote_username: string;
   server_user_id: string | null;
   user_server_id: string | null;
   username: string | null;
   identity_name: string | null;
   thumb: string | null;
+  thumb_server_id: string | null;
 }
 
 function at(value: Date | string): Date {
@@ -53,6 +57,7 @@ function requesterOf(row: AnalyticsSqlRow): RequestRequester {
         username: row.username,
         identityName: row.identity_name,
         thumb: row.thumb,
+        thumbServerId: row.thumb_server_id,
       }
     : {
         serverUserId: null,
@@ -61,6 +66,7 @@ function requesterOf(row: AnalyticsSqlRow): RequestRequester {
         username: row.remote_username,
         identityName: null,
         thumb: null,
+        thumbServerId: null,
       };
 }
 
@@ -279,19 +285,22 @@ export async function getRequestsAnalytics(
       mr.requested_at,
       mr.available_at,
       mr.seasons,
+      mr.profile_id,
       mr.remote_username,
       mr.server_user_id,
       su.user_id AS lens_user_id,
       su.server_id AS user_server_id,
       su.username,
-      u.name AS identity_name,
-      COALESCE(u.thumbnail, su.thumb_url) AS thumb
+      COALESCE(u.name, u.username) AS identity_name,
+      u.thumbnail AS thumb,
+      pic.server_id AS thumb_server_id
     FROM media_requests mr
     JOIN request_services rs ON rs.id = mr.service_id
     -- A merge repoints library rows but not requests, so the id stored at sync time can be a loser.
     LEFT JOIN media cm ON cm.id = mr.media_id
     LEFT JOIN server_users su ON su.id = mr.server_user_id
     LEFT JOIN users u ON u.id = su.user_id
+    ${personPictureJoinSql()}
     WHERE mr.deleted_at IS NULL ${authFragment}
     ORDER BY mr.requested_at DESC, mr.id
   `);
@@ -303,7 +312,13 @@ export async function getRequestsAnalytics(
     [...new Set(landed.flatMap((row) => (row.media_id ? [row.media_id] : [])))],
     serverIds
   );
-  const plays = await fetchRequestPlays(serverIds, showOthers ? 'all' : scope);
+  const [plays, profiles] = await Promise.all([
+    fetchRequestPlays(serverIds, showOthers ? 'all' : scope),
+    readCurrentProfiles(
+      db,
+      landed.map((row) => row.profile_id)
+    ),
+  ]);
 
   const sizeBuckets = new Map<string, [number, number][]>();
   const outcomes = landed.map((row): RequestOutcomeRow => {
@@ -322,6 +337,7 @@ export async function getRequestsAnalytics(
       seasons: row.seasons,
       fileSizeBytes: rowBuckets.reduce((sum, [, bytes]) => sum + bytes, 0),
       requester: requesterOf(row),
+      nonMainProfile: row.profile_id ? profiles.get(row.profile_id)?.nonMainProfile : undefined,
     };
   });
 

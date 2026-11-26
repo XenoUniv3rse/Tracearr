@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: main
           fetch-depth: 0
@@ -37,8 +37,26 @@ jobs:
           fi
 
           if ! git merge --no-edit upstream/main; then
-            echo "::error::Merge conflict with upstream. Resolve manually: git fetch upstream && git merge upstream/main"
+            conflicts=$(git diff --name-only --diff-filter=U)
             git merge --abort
+            {
+              echo "## Upstream merge conflicts"
+              echo
+              echo "Upstream changed the same lines as this fork. Resolve locally and push to main:"
+              echo
+              echo '```sh'
+              echo 'git fetch upstream && git merge upstream/main'
+              echo '```'
+              echo
+              echo "If \`_journal.json\` is listed, both sides added a migration: keep upstream's"
+              echo "numbering and renumber the fork's migration after upstream's last one."
+              echo
+              echo "Conflicted files:"
+              echo '```'
+              echo "$conflicts"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Merge conflict with upstream in $(echo "$conflicts" | wc -l) file(s); see the run summary"
             exit 1
           fi
 

@@ -12,10 +12,19 @@ vi.mock('react-i18next', () => ({
 
 vi.mock('@/hooks/queries', () => ({
   useLinkOwnerAccount: vi.fn(),
+  useOwnerAccountLinked: vi.fn(),
 }));
 
-import { useLinkOwnerAccount } from '@/hooks/queries';
-import { OwnerLinkDialog } from './OwnerLinkDialog';
+vi.mock('@/components/auth/useTofaSignIn', () => ({ useTofaSignIn: vi.fn() }));
+
+const siloPairing = vi.hoisted(() => ({ current: {} as Record<string, unknown> }));
+vi.mock('@/hooks/queries/useSiloPairing', () => ({
+  useSiloPairing: () => siloPairing.current,
+}));
+
+import { useTofaSignIn } from '@/components/auth/useTofaSignIn';
+import { useLinkOwnerAccount, useOwnerAccountLinked } from '@/hooks/queries';
+import { OwnerLinkDialog, SiloOwnerLinkDialog, TofaOwnerLinkDialog } from './OwnerLinkDialog';
 
 const server = { id: 'srv-1', name: 'Home', type: 'jellyfin' } as unknown as Server;
 
@@ -82,5 +91,77 @@ describe('OwnerLinkDialog', () => {
 
     expect(screen.getByText('servers.ownerAccount.dialog.otherAccounts')).toBeInTheDocument();
     expect(screen.queryByRole('textbox', { name: /confirmLabel/ })).not.toBeInTheDocument();
+  });
+});
+
+describe('TofaOwnerLinkDialog', () => {
+  it('links through a tofa sign-in for this server and closes once linked', async () => {
+    const user = userEvent.setup();
+    const start = vi.fn();
+    const linked = vi.fn();
+    const onOpenChange = vi.fn();
+    vi.mocked(useOwnerAccountLinked).mockReturnValue(linked);
+    vi.mocked(useTofaSignIn).mockReturnValue({
+      step: 'idle',
+      error: null,
+      start,
+    } as unknown as ReturnType<typeof useTofaSignIn>);
+    const tofaServer = { id: 'srv-2', name: 'Den', type: 'tofa' } as unknown as Server;
+
+    render(<TofaOwnerLinkDialog open onOpenChange={onOpenChange} server={tofaServer} />);
+    await user.click(screen.getByRole('button', { name: 'pages:tofa.signIn' }));
+
+    expect(start).toHaveBeenCalled();
+    const options = vi.mocked(useTofaSignIn).mock.calls[0]?.[0];
+    expect(options).toMatchObject({ purpose: { link: 'srv-2' } });
+    options?.onLinked?.();
+    expect(linked).toHaveBeenCalled();
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+});
+
+describe('SiloOwnerLinkDialog', () => {
+  const siloServer = { id: 'srv-3', name: 'Vault', type: 'silo' } as unknown as Server;
+  const code = {
+    handle: 'h-1',
+    userCode: '48217730',
+    link: 'http://silo.lan:8090/activate?code=48217730',
+    expiresIn: 900,
+    interval: 5,
+  };
+
+  it('starts a link for this server and shows the code with the approve line', () => {
+    const start = vi.fn();
+    siloPairing.current = {
+      start,
+      starting: false,
+      pairing: code,
+      check: { status: 'pending', opened: false },
+      error: null,
+    };
+
+    render(<SiloOwnerLinkDialog open onOpenChange={vi.fn()} server={siloServer} />);
+
+    expect(start).toHaveBeenCalledExactlyOnceWith({ purpose: 'link', serverId: 'srv-3' });
+    expect(screen.getByText('4821 7730')).toBeInTheDocument();
+    expect(screen.getByText('servers.ownerAccount.siloDialog.description')).toBeInTheDocument();
+  });
+
+  it('closes once linked', () => {
+    const linked = vi.fn();
+    const onOpenChange = vi.fn();
+    vi.mocked(useOwnerAccountLinked).mockReturnValue(linked);
+    siloPairing.current = {
+      start: vi.fn(),
+      starting: false,
+      pairing: code,
+      check: { status: 'linked' },
+      error: null,
+    };
+
+    render(<SiloOwnerLinkDialog open onOpenChange={onOpenChange} server={siloServer} />);
+
+    expect(linked).toHaveBeenCalledOnce();
+    expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 });

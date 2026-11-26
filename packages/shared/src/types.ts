@@ -62,6 +62,8 @@ export interface Server {
   /** When Tracearr stopped contacting this server. Null, or absent on older payloads, while it is live. */
   historicalAt?: string | null;
   allowMemberLogin?: boolean;
+  /** False when the saved API key may not stop streams; null for servers whose key always may. */
+  canStopStreams?: boolean | null;
   /** When false, Tracearr skips library catalog sync but keeps session monitoring. Defaults to true. */
   librarySyncEnabled?: boolean;
   createdAt: Date;
@@ -129,6 +131,12 @@ export interface ServerUser {
 export interface ServerUserWithIdentity extends ServerUser {
   serverName: string;
   identityName: string | null;
+  // The Tracearr user's name, the same under every server filter: identityName, else the
+  // user's username, not this account's `username`. Only populated by the list endpoint.
+  personName?: string;
+  // Only the list endpoint: there thumbUrl is the person's picture, loaded through this server
+  // (null for a full URL), not the representative account's picture.
+  thumbServerId?: string | null;
   role: UserRole; // From linked User identity
   loginAccess: LoginAccess; // From linked User identity
   lastLoginAt: Date | string | null; // Tracearr sign-ins of the linked identity
@@ -197,6 +205,8 @@ export interface ServerUserFullDetail {
   user: ServerUserDetail;
   identity: {
     userId: string;
+    /** The Tracearr user's username, which names the person when identityName is unset. */
+    username: string;
     aggregateTrustScore: number;
     totalViolations: number;
     contactEmail: string | null;
@@ -219,6 +229,8 @@ export interface ServerUserFullDetail {
     total: number;
     hasMore: boolean;
   };
+  /** The profiles of the identity's accounts, removed ones included */
+  profiles: ProfileFilterOption[];
   locations: UserLocation[];
   devices: UserDevice[];
   violations: {
@@ -276,10 +288,11 @@ export interface OwnerLinkCandidate {
   blockedReason: OwnerLinkBlockedReason | null;
 }
 
-/** The owner's own account on one Jellyfin or Emby server, or the accounts it could be. */
+/** The owner's own account on one Jellyfin, Emby or tofa server, or the accounts it could be. */
 export interface OwnerLinkServer {
   serverId: string;
-  linked: { serverUserId: string; username: string } | null;
+  /** canUnlink is false for the tofa account the owner's own tofa sign-in came with, which stays. */
+  linked: { serverUserId: string; username: string; canUnlink: boolean } | null;
   candidates: OwnerLinkCandidate[];
 }
 
@@ -305,7 +318,8 @@ export interface MergeSuggestionIdentity {
 }
 
 export interface MergeSuggestion {
-  matchType: 'email' | 'username';
+  /** linkedAccount: one server reports the other account as its user's own; matchValue is that account's username */
+  matchType: 'linkedAccount' | 'email' | 'username';
   matchValue: string;
   users: [MergeSuggestionIdentity, MergeSuggestionIdentity];
   requiredTargetUserId: string | null;
@@ -331,12 +345,42 @@ export interface SetupStatus {
     plex: boolean;
     oidc: boolean;
     oidcProviderName: string | null;
+    tofa: boolean;
     member: boolean;
     /** SSO-only is hiding the owner's and admins' other methods; /login?all shows them. */
     ssoOnly: boolean;
   };
-  memberLoginServers: { id: string; name: string; type: ServerType; quickConnect: boolean }[];
+  memberLoginServers: {
+    id: string;
+    name: string;
+    type: ServerType;
+    /** A code the member approves on the server: Jellyfin's Quick Connect, Silo's pairing */
+    codeSignIn: boolean;
+    passwordSignIn: boolean;
+  }[];
 }
+
+/** What a Silo sign-in code is for: adding a server, replacing its key, or linking the owner's own account */
+export type SiloPairPurpose = 'add-server' | 'rekey' | 'link';
+
+export interface SiloPairStart {
+  handle: string;
+  userCode: string;
+  /** verification_uri_complete, on the server's public URL origin when Tracearr has one */
+  link: string;
+  expiresIn: number;
+  interval: number;
+}
+
+export type SiloPairCheck =
+  | { status: 'pending'; opened: boolean }
+  | { status: 'expired' }
+  | { status: 'not-admin' }
+  | { status: 'needs-pin'; wrongPin: boolean }
+  | { status: 'pin-locked' }
+  | { status: 'added'; server: Server; canStopStreams: boolean }
+  | { status: 'rekeyed'; oldKeyLeft: boolean }
+  | { status: 'linked' };
 
 // Session types
 export type SessionState = 'playing' | 'paused' | 'stopped';
@@ -413,6 +457,10 @@ export interface TranscodeInfo {
   /** Seconds from the file start that the transcoder has ready (Plex only; Jellyfin sends none) */
   maxOffsetAvailable?: number;
   reasons?: string[];
+  /** Playback health the client reports (tofa only) */
+  rebufferCount?: number;
+  rebufferDurationMs?: number;
+  droppedFrames?: number;
 }
 
 /** Subtitle stream information */
@@ -471,6 +519,14 @@ export const DEFAULT_STREAM_DETAILS: StreamDetailFields = {
   subtitleInfo: null,
 };
 
+/** A profile other than its account's main one, as screens show it */
+export interface NonMainProfile {
+  name: string;
+  thumbUrl: string | null;
+  /** The server no longer lists the profile; its plays keep the last name it had */
+  removed: boolean;
+}
+
 export interface Session extends StreamDetailFields {
   id: string;
   serverId: string;
@@ -522,6 +578,18 @@ export interface Session extends StreamDetailFields {
   geoAsnOrganization: string | null;
   // A local network session; its geo fields hold its server's location when one is set
   isLocal: boolean;
+  /**
+   * Tracearr's server_profiles id for the profile that played, where one account holds several
+   * (tofa); null elsewhere. The server's own id for it is MediaSession.user.profileId.
+   */
+  profileId: string | null;
+  /** The profile's current name, else the name stored with the play */
+  profileName: string | null;
+  /**
+   * The profile that played, when it is not its account's main profile. A main profile shows as
+   * the account, so it is never set for one.
+   */
+  nonMainProfile?: NonMainProfile;
   playerName: string | null; // Friendly device name
   deviceId: string | null; // Unique device identifier (machineIdentifier)
   product: string | null; // Product/app name (e.g., "Plex for iOS")
@@ -941,6 +1009,17 @@ export interface UserRangeStats {
   serverPeakHour: number | null;
   personPeakHour: number | null;
   mediaTypeSplit: { movie: number; episode: number; track: number; other: number };
+  /** Plays and watch time per profile, for the profiles with a play in the range */
+  profiles: {
+    profileId: string;
+    name: string;
+    removed: boolean;
+    /** The account's main profile, which shows as the account */
+    main: boolean;
+    accountUsername: string;
+    plays: number;
+    watchMs: number;
+  }[];
   /** Top 6 */
   topGenres: { genre: string; plays: number }[];
   /** Top 5 */
@@ -1038,8 +1117,8 @@ export interface ServerResourceDataPoint {
   timespan: number;
   /** System-wide CPU utilization percentage; null when the source cannot see the host (non-Linux plugin hosts) */
   hostCpuUtilization: number | null;
-  /** Media server process CPU utilization percentage */
-  processCpuUtilization: number;
+  /** Media server process CPU utilization percentage; null when the server reports none for its process (Silo) */
+  processCpuUtilization: number | null;
   /** System-wide memory utilization percentage; null when the source cannot see the host */
   hostMemoryUtilization: number | null;
   /** Media server process memory utilization percentage */
@@ -1128,6 +1207,7 @@ export interface LoginMethods {
   local: boolean;
   plex: boolean;
   oidc: boolean;
+  tofa: boolean;
   member: boolean;
 }
 
@@ -1269,7 +1349,16 @@ export interface HeavyOpsWaitingFor {
 
 // Tautulli import types
 export interface TautulliImportProgress {
-  status: 'idle' | 'waiting' | 'fetching' | 'processing' | 'complete' | 'error';
+  serverId: string;
+  status:
+    | 'idle'
+    | 'waiting'
+    | 'fetching'
+    | 'processing'
+    | 'enriching'
+    | 'retrying'
+    | 'complete'
+    | 'error';
   /** Expected total from API (may differ from actual if API count is stale) */
   totalRecords: number;
   /** Actual records fetched from API so far */
@@ -1295,10 +1384,13 @@ export interface TautulliImportProgress {
   message: string;
   /** Present when status='waiting' - what this job is waiting for */
   waitingFor?: HeavyOpsWaitingFor;
+  /** Present when status='retrying' */
+  retry?: ImportRetry;
 }
 
 export interface TautulliImportResult {
-  success: boolean;
+  /** Always true: a failed import throws */
+  success: true;
   imported: number;
   updated: number;
   /** No longer set; kept for clients built against older versions */
@@ -1316,7 +1408,9 @@ export interface TautulliImportResult {
 
 // Jellystat import types
 export interface JellystatImportProgress {
-  status: 'idle' | 'waiting' | 'parsing' | 'enriching' | 'processing' | 'complete' | 'error';
+  serverId: string;
+  status:
+    'idle' | 'waiting' | 'parsing' | 'enriching' | 'processing' | 'retrying' | 'complete' | 'error';
   totalRecords: number;
   processedRecords: number;
   importedRecords: number;
@@ -1335,10 +1429,13 @@ export interface JellystatImportProgress {
   message: string;
   /** Present when status='waiting' - what this job is waiting for */
   waitingFor?: HeavyOpsWaitingFor;
+  /** Present when status='retrying' */
+  retry?: ImportRetry;
 }
 
 export interface JellystatImportResult {
-  success: boolean;
+  /** Always true: a failed import throws */
+  success: true;
   imported: number;
   updated: number;
   skipped: number;
@@ -1362,6 +1459,7 @@ export interface JellystatImportResult {
 
 // Playback Reporting plugin import types
 export interface PlaybackReportingImportProgress {
+  serverId: string;
   status:
     | 'idle'
     | 'waiting'
@@ -1369,6 +1467,7 @@ export interface PlaybackReportingImportProgress {
     | 'fetching'
     | 'enriching'
     | 'processing'
+    | 'retrying'
     | 'complete'
     | 'error';
   totalRecords: number;
@@ -1391,10 +1490,13 @@ export interface PlaybackReportingImportProgress {
   message: string;
   /** Present when status='waiting' - what this job is waiting for */
   waitingFor?: HeavyOpsWaitingFor;
+  /** Present when status='retrying' */
+  retry?: ImportRetry;
 }
 
 export interface PlaybackReportingImportResult {
-  success: boolean;
+  /** Always true: a failed import throws */
+  success: true;
   imported: number;
   skipped: number;
   duplicates: number;
@@ -1411,6 +1513,74 @@ export interface PlaybackReportingImportResult {
   }[];
 }
 
+/** A server's own watch history import */
+export interface ServerHistoryImportProgress {
+  serverId: string;
+  status: 'idle' | 'waiting' | 'fetching' | 'processing' | 'retrying' | 'complete' | 'error';
+  fetchedRecords: number;
+  processedRecords: number;
+  importedRecords: number;
+  skippedRecords: number;
+  /** Skipped: a play Tracearr captured itself, or one an earlier import brought in */
+  duplicateRecords: number;
+  /** Skipped: user not found in Tracearr (sync server first) */
+  unknownUserRecords: number;
+  /** Skipped: a play still running, which has no end yet */
+  activeRecords: number;
+  errorRecords: number;
+  message: string;
+  /** Present when status='waiting' - what this job is waiting for */
+  waitingFor?: HeavyOpsWaitingFor;
+  /** Present when status='retrying' */
+  retry?: ImportRetry;
+}
+
+export interface ServerHistoryImportResult {
+  /** Always true: a failed import throws */
+  success: true;
+  imported: number;
+  skipped: number;
+  duplicates: number;
+  errors: number;
+  message: string;
+  skippedUsers?: {
+    userId: string;
+    username: string | null;
+    recordCount: number;
+  }[];
+}
+
+/**
+ * An import held while the server's first library sync is owed, queued or running, until a
+ * library sync of the server completes (or a day at most).
+ */
+export interface ImportWaitingForLibrarySync {
+  state: 'waitingForLibrarySync';
+  /** The library sync it waits for; null when none is queued or running for the server */
+  librarySync: { state: 'queued' | 'running'; progress: number | null } | null;
+}
+
+/** An import attempt that failed with a retry still to come */
+export interface ImportRetry {
+  /** The attempt that failed, counted from 1 */
+  attempt: number;
+  /** Attempts allowed in all */
+  attempts: number;
+  reason: string | null;
+}
+
+/**
+ * Where a server's latest import from one source stands: the one held for the server's first
+ * library sync, or one the owner started.
+ */
+export type LatestImportStatus<Progress, Result> =
+  | ImportWaitingForLibrarySync
+  | { state: 'queued' }
+  | { state: 'running'; progress: Progress | null }
+  | ({ state: 'retrying' } & ImportRetry)
+  | { state: 'failed'; reason: string | null }
+  | { state: 'complete'; result: Result; finishedAt: number | null };
+
 // Library sync progress types
 export interface LibrarySyncProgress {
   serverId: string;
@@ -1426,6 +1596,8 @@ export interface LibrarySyncProgress {
   startedAt: string;
   completedAt?: string;
   error?: string;
+  /** Set on the error event of a server's first library sync once its last attempt failed */
+  firstSyncFailed?: true;
 }
 
 /** Why the poller marked a server down, when it knows; absent for unreachable. */
@@ -1442,6 +1614,7 @@ export interface ServerToClientEvents {
   'import:progress': (progress: TautulliImportProgress) => void;
   'import:jellystat:progress': (progress: JellystatImportProgress) => void;
   'import:playbackreporting:progress': (progress: PlaybackReportingImportProgress) => void;
+  'import:server-history:progress': (progress: ServerHistoryImportProgress) => void;
   'maintenance:progress': (progress: MaintenanceJobProgress) => void;
   'library:sync:progress': (progress: LibrarySyncProgress) => void;
   'tasks:updated': (tasks: RunningTask[]) => void;
@@ -1500,7 +1673,8 @@ export interface UserDevice {
   locations: DeviceLocation[]; // Where this device has been used from
 }
 
-export type MediaDownloadSource = 'activity_log' | 'emby_sync' | 'plex' | 'jellyfin_transcode';
+export type MediaDownloadSource =
+  'activity_log' | 'emby_sync' | 'plex' | 'jellyfin_transcode' | 'tofa' | 'silo';
 
 export interface MediaDownloadRow {
   id: string;
@@ -1511,6 +1685,8 @@ export interface MediaDownloadRow {
   username: string | null;
   identityName: string | null;
   thumbUrl: string | null;
+  /** The profile that downloaded, when it is not the account's main one */
+  nonMainProfile?: NonMainProfile;
   libraryItemId: string | null;
   mediaId: string | null;
   title: string;
@@ -1621,6 +1797,20 @@ export interface UserFilterOption {
 }
 
 /**
+ * Profile option for the profile filter, grouped by its account in the dropdown.
+ */
+export interface ProfileFilterOption {
+  id: string;
+  name: string;
+  serverUserId: string;
+  accountUsername: string;
+  serverName: string;
+  /** The account's main profile, which shows as the account */
+  main: boolean;
+  removed: boolean;
+}
+
+/**
  * Server option for server filter dropdown.
  */
 export interface ServerFilterOption {
@@ -1656,6 +1846,8 @@ export interface HistoryFilterOptions {
   cities: FilterOptionItem[];
   /** Available users (with avatar info) */
   users: UserFilterOption[];
+  /** Profiles on the selected servers, removed ones included */
+  profiles: ProfileFilterOption[];
   /** Available servers (optional, included when requested) */
   servers?: ServerFilterOption[];
 }
@@ -1664,7 +1856,10 @@ export interface HistoryFilterOptions {
  * Extended filter options for rules builder.
  * Includes all countries with session indicators and servers.
  */
-export interface AutomationFilterOptions extends Omit<HistoryFilterOptions, 'countries'> {
+export interface AutomationFilterOptions extends Omit<
+  HistoryFilterOptions,
+  'countries' | 'profiles'
+> {
   /** All countries with session activity indicator */
   countries: CountryOption[];
   /** Available servers */
@@ -2025,7 +2220,7 @@ export interface TerminationLogWithDetails {
   serverUserId: string;
   trigger: TerminationTrigger;
   triggeredByUserId: string | null;
-  triggeredByUsername: string | null; // Joined from users table
+  triggeredByUsername: string | null; // The person who terminated: users.name, else users.username
   ruleId: string | null;
   ruleName: string | null; // Joined from rules table
   violationId: string | null;
@@ -2171,7 +2366,9 @@ export type MaintenanceJobType =
   | 'backfill_session_identity'
   | 'remove_import_duplicates'
   | 'link_imported_history'
-  | 'sync_server_locations';
+  | 'sync_server_locations'
+  | 'backfill_tofa_profiles'
+  | 'repair_imported_links';
 
 export type MaintenanceJobStatus = 'idle' | 'waiting' | 'running' | 'complete' | 'error';
 
@@ -2210,6 +2407,7 @@ export type RunningTaskType =
   | 'tautulli_import'
   | 'jellystat_import'
   | 'playback_reporting_import'
+  | 'server_history_import'
   | 'image_precache'
   | 'maintenance';
 
@@ -2474,7 +2672,7 @@ export interface DailyBandwidthResponse {
 // Top bandwidth user
 export interface BandwidthTopUser {
   username: string;
-  /** Display name from linked identity (null if no linked user) */
+  /** The person's name: the Tracearr display name, else the Tracearr username */
   identityName: string | null;
   /** Avatar URL from server user */
   thumbUrl: string | null;
@@ -3086,6 +3284,12 @@ export interface MediaAvailabilityEntry {
   /** Library display name, null until that server's library sync has recorded it. */
   libraryName: string | null;
   ratingKey: string;
+  /** Episode and season rows only: this server's key for the show. */
+  showRatingKey: string | null;
+  /** Episode and season rows only. */
+  seasonNumber: number | null;
+  /** Episode rows only. */
+  episodeNumber: number | null;
   addedAt: string;
   removedAt: string | null;
   videoResolution: string | null;
@@ -3218,8 +3422,10 @@ export interface MediaWatcherEntry {
     serverId: string;
     username: string | null;
     identityName: string | null;
-    /** Identity thumbnail when set, else the server account's avatar. */
+    /** The person's picture: their most recently active account's that has one. */
     thumb: string | null;
+    /** Server the picture loads through; null for a full URL. */
+    thumbServerId: string | null;
   };
   plays: number;
   watchTimeMs: number;

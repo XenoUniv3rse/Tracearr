@@ -5,18 +5,31 @@
  * from the earliest committed started_at, including when the walk throws
  * after committing batches, unless the job lost its lock. Job history marks
  * system and auto-triggered jobs as automatic. The automatic location sync is
- * queued with a single attempt, and only when a server is behind.
+ * queued with a single attempt, and only when a server is behind. The imported
+ * link repair is queued once per repair version and stops after five failed
+ * automatic runs.
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { UnrecoverableError, type Job } from 'bullmq';
+import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
+import { DelayedError, UnrecoverableError, type Job } from 'bullmq';
 
-const { mockGetJobs, mockAdd } = vi.hoisted(() => ({ mockGetJobs: vi.fn(), mockAdd: vi.fn() }));
+const { mockGetJobs, mockAdd, workerHandlers } = vi.hoisted(() => ({
+  mockGetJobs: vi.fn(),
+  mockAdd: vi.fn(),
+  workerHandlers: new Map<string, (...args: unknown[]) => void>(),
+}));
 
 vi.mock('bullmq', async (importOriginal) => ({
   ...(await importOriginal<typeof import('bullmq')>()),
   Queue: vi.fn(function () {
     return { on: vi.fn(), getJobs: mockGetJobs, add: mockAdd };
+  }),
+  Worker: vi.fn(function () {
+    return {
+      on: (event: string, handler: (...args: unknown[]) => void) =>
+        workerHandlers.set(event, handler),
+      once: vi.fn(),
+    };
   }),
 }));
 
@@ -41,6 +54,25 @@ vi.mock('../../services/cache.js', () => ({
   getPubSubService: vi.fn().mockReturnValue(null),
 }));
 
+vi.mock('../../services/settings.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../services/settings.js')>()),
+  getSetting: vi.fn(),
+  setSetting: vi.fn(),
+}));
+
+// The real Tautulli service imports this queue, which would load it before the walk mock exists.
+vi.mock('../../services/tautulli.js', () => ({ TautulliService: vi.fn() }));
+
+vi.mock('../importedHistoryLinking.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../importedHistoryLinking.js')>()),
+  runImportedHistoryLinkingWalk: vi.fn(),
+}));
+
+vi.mock('../heavyOpsLock.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../heavyOpsLock.js')>()),
+  isImportWaiting: vi.fn(),
+}));
+
 vi.mock('../lockUtils.js', () => ({
   extendJobLock: vi.fn(),
   DEFAULT_LOCK_DURATION_MS: 60_000,
@@ -55,12 +87,21 @@ import {
 import { PROGRESS_COLUMNS, walkFixImportedProgress } from '../sessionNormalize.js';
 import { queryChain } from '../../test/helpers.js';
 import { extendJobLock } from '../lockUtils.js';
+import { isImportWaiting } from '../heavyOpsLock.js';
+import { getSetting, setSetting } from '../../services/settings.js';
+import { IMPORTED_LINK_REPAIR_VERSION } from '../importedLinkRepair.js';
+import { runImportedHistoryLinkingWalk } from '../importedHistoryLinking.js';
 import {
+  enqueueImportedLinkRepairIfBehind,
   enqueueMaintenanceJob,
   enqueueServerLocationSyncIfBehind,
   getMaintenanceJobHistory,
   initMaintenanceQueue,
+  startMaintenanceWorker,
+  processBackfillLibrarySnapshotsJob,
+  processNormalizeLibrarySnapshotsJob,
   processFixImportedProgressJob,
+  runImportedHistoryLinking,
   runSessionMaintenanceWalk,
   getMaintenanceProgress,
   type MaintenanceJobData,
@@ -267,6 +308,31 @@ describe('aggregate refresh after a walk', () => {
     expect(aggregatesReadingSessionColumns).toHaveBeenCalledWith(PROGRESS_COLUMNS);
     expect(refreshed()).toEqual(['daily_content_engagement', 'user_media_plays_daily']);
   });
+
+  it('refreshes only the aggregates that read the columns a link writes for link_imported_history', async () => {
+    vi.mocked(aggregatesReadingSessionColumns).mockImplementation(async (columns) =>
+      columns.includes('media_id') ? ['user_media_plays_daily'] : []
+    );
+    vi.mocked(runImportedHistoryLinkingWalk).mockImplementation(async ({ onCommit }) => {
+      onCommit(COMMITTED);
+      return { total: 1, earliest: COMMITTED, failedRanges: [], details: '' };
+    });
+
+    await runImportedHistoryLinking(job(), {
+      tautulli: null,
+      trigger: 'manual',
+      hasPendingLibrarySync: async () => false,
+    });
+
+    expect(aggregatesReadingSessionColumns).toHaveBeenCalledWith([
+      'media_id',
+      'show_media_id',
+      'imdb_id',
+      'tmdb_id',
+      'tvdb_id',
+    ]);
+    expect(refreshed()).toEqual(['user_media_plays_daily']);
+  });
 });
 
 describe('getMaintenanceJobHistory', () => {
@@ -346,5 +412,184 @@ describe('enqueueServerLocationSyncIfBehind', () => {
       jobId: expect.stringMatching(/^maintenance-/),
       deduplication: { id: 'maintenance' },
     });
+  });
+});
+
+describe('enqueueImportedLinkRepairIfBehind', () => {
+  const state = (fields: Record<string, unknown>) =>
+    vi.mocked(getSetting).mockResolvedValue({
+      version: 0,
+      autoAttempts: 0,
+      attemptsResetFor: 0,
+      refreshFrom: null,
+      breaker: null,
+      ...fields,
+    } as never);
+
+  beforeEach(() => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    initMaintenanceQueue('redis://localhost:6379');
+    mockAdd.mockImplementation(async (_name: string, _data: unknown, opts: { jobId: string }) => ({
+      id: opts.jobId,
+    }));
+  });
+
+  it('queues once per version and stops at five failed auto runs', async () => {
+    const current = IMPORTED_LINK_REPAIR_VERSION;
+
+    state({ version: current - 1 });
+    await expect(enqueueImportedLinkRepairIfBehind()).resolves.toBe(true);
+    expect(mockAdd).toHaveBeenCalledWith(
+      'maintenance-repair_imported_links',
+      { type: 'repair_imported_links', userId: 'system', options: { trigger: 'auto' } },
+      expect.objectContaining({ attempts: 1 })
+    );
+
+    state({ version: current });
+    await expect(enqueueImportedLinkRepairIfBehind()).resolves.toBe(false);
+
+    state({ version: current - 1, autoAttempts: 4, attemptsResetFor: current });
+    await expect(enqueueImportedLinkRepairIfBehind()).resolves.toBe(true);
+
+    state({ version: current - 1, autoAttempts: 5, attemptsResetFor: current });
+    await expect(enqueueImportedLinkRepairIfBehind()).resolves.toBe(false);
+
+    // Failures counted for an earlier version do not hold back this one.
+    state({ version: current - 1, autoAttempts: 5, attemptsResetFor: current - 1 });
+    await expect(enqueueImportedLinkRepairIfBehind()).resolves.toBe(true);
+
+    expect(mockAdd).toHaveBeenCalledTimes(3);
+  });
+
+  it('checks again after any maintenance job completes', async () => {
+    state({ version: IMPORTED_LINK_REPAIR_VERSION - 1 });
+    vi.mocked(db.select).mockReturnValue(queryChain(vi.fn, []));
+    startMaintenanceWorker();
+
+    workerHandlers.get('completed')?.({ id: 'done', data: { type: 'normalize_players' } });
+
+    await vi.waitFor(() =>
+      expect(mockAdd).toHaveBeenCalledWith(
+        'maintenance-repair_imported_links',
+        expect.objectContaining({ type: 'repair_imported_links' }),
+        expect.objectContaining({ attempts: 1 })
+      )
+    );
+  });
+
+  it('queues nothing while another maintenance job holds the queue', async () => {
+    state({ version: IMPORTED_LINK_REPAIR_VERSION - 1 });
+    mockAdd.mockResolvedValueOnce({ id: 'maintenance-busy' });
+
+    await expect(enqueueImportedLinkRepairIfBehind()).resolves.toBe(false);
+  });
+});
+
+describe('library snapshot backfill', () => {
+  const resume = {
+    processed: 2,
+    created: 40,
+    cleanedUp: 0,
+    errors: 0,
+    earliest: '2020-01-01',
+    refreshFrom: '2024-01-01T00:00:00.000Z',
+    startedAt: Date.parse('2026-11-15T10:00:00Z'),
+  };
+
+  function backfillJob(
+    data: MaintenanceJobData = {
+      type: 'backfill_library_snapshots',
+      userId: 'system',
+      backfillResume: resume,
+    }
+  ) {
+    return {
+      id: 'backfill-job',
+      token: 'token',
+      data,
+      updateData: vi.fn(),
+      updateProgress: vi.fn(),
+      moveToDelayed: vi.fn(),
+    } as unknown as Job<MaintenanceJobData> & { updateData: Mock; moveToDelayed: Mock };
+  }
+
+  beforeEach(() => {
+    vi.mocked(extendJobLock).mockResolvedValue(undefined);
+    vi.mocked(db.execute).mockResolvedValue({ rows: [{ count: 3 }] } as never);
+    vi.mocked(safeFullRefreshAggregate).mockImplementation(async (_name, _start, _end, options) => {
+      options?.onProgress?.({ currentBatchEnd: '2024-01-31T00:00:00.000Z' } as never);
+      await options?.pauseWhen?.();
+      return [];
+    });
+  });
+
+  it('hands the lock to a waiting import after a refresh batch and keeps where it stopped', async () => {
+    vi.mocked(isImportWaiting).mockResolvedValue(true);
+    const job = backfillJob();
+
+    await expect(processBackfillLibrarySnapshotsJob(job)).rejects.toBeInstanceOf(DelayedError);
+
+    expect(safeFullRefreshAggregate).toHaveBeenCalledWith(
+      'library_stats_daily',
+      new Date(resume.refreshFrom),
+      expect.any(Date),
+      expect.any(Object)
+    );
+    expect(job.updateData).toHaveBeenCalledWith(
+      expect.objectContaining({
+        backfillResume: { ...resume, refreshFrom: '2024-01-31T00:00:00.000Z' },
+      })
+    );
+    expect(job.moveToDelayed).toHaveBeenCalledOnce();
+  });
+
+  it('finishes a resumed run with the counts and start time of the run it continues', async () => {
+    vi.mocked(isImportWaiting).mockResolvedValue(false);
+    vi.setSystemTime(resume.startedAt + 90_000);
+    const job = backfillJob();
+
+    const result = await processBackfillLibrarySnapshotsJob(job);
+
+    expect(result).toMatchObject({
+      success: true,
+      processed: 2,
+      updated: 40,
+      skipped: 0,
+      durationMs: 90_000,
+    });
+    expect(job.moveToDelayed).not.toHaveBeenCalled();
+  });
+
+  it('refreshes a snapshot normalization through to its stamp while an import waits', async () => {
+    vi.mocked(isImportWaiting).mockResolvedValue(true);
+    vi.mocked(getSetting).mockImplementation((async (key: string) =>
+      key === 'mediaVersionsBackfilledAt' ? '2026-11-01T00:00:00Z' : null) as never);
+    vi.mocked(db.execute).mockImplementation((async (query: unknown) => {
+      const text = JSON.stringify(query);
+      if (text.includes('GROUP BY server_id, library_id')) {
+        return {
+          rows: [
+            {
+              server_id: 'srv-1',
+              library_id: 'lib-1',
+              start_date: '2026-11-10',
+              end_date: '2026-11-15',
+              item_count: '5',
+            },
+          ],
+        };
+      }
+      if (text.includes('MIN(snapshot_time)')) return { rows: [{ earliest: '2020-01-01' }] };
+      return { rows: [{ count: 3 }], rowCount: 0 };
+    }) as never);
+    vi.mocked(db.transaction).mockImplementation((async (run: (tx: unknown) => unknown) =>
+      run({ execute: vi.fn().mockResolvedValue({ rows: [], rowCount: 0 }) })) as never);
+    const job = backfillJob({ type: 'normalize_library_snapshots', userId: 'system' });
+
+    const result = await processNormalizeLibrarySnapshotsJob(job);
+
+    expect(result).toMatchObject({ success: true, type: 'normalize_library_snapshots' });
+    expect(job.moveToDelayed).not.toHaveBeenCalled();
+    expect(setSetting).toHaveBeenCalledWith('snapshotsNormalizedAt', expect.any(String));
   });
 });

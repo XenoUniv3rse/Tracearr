@@ -14,14 +14,13 @@ import { ChartEmpty } from './ChartEmpty';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Cpu, MemoryStick } from 'lucide-react';
 
-// Colors matching Plex's style
 const COLORS = {
-  process: '#00b4e4', // Plex-style cyan for "Plex Media Server"
-  system: '#cc7b9f', // Pink/purple for "System"
-  processGradientStart: 'rgba(0, 180, 228, 0.3)',
-  processGradientEnd: 'rgba(0, 180, 228, 0.05)',
-  systemGradientStart: 'rgba(204, 123, 159, 0.3)',
-  systemGradientEnd: 'rgba(204, 123, 159, 0.05)',
+  process: 'oklch(var(--chart-1))',
+  system: 'oklch(var(--chart-2))',
+  processGradientStart: 'oklch(var(--chart-1) / 0.3)',
+  processGradientEnd: 'oklch(var(--chart-1) / 0.05)',
+  systemGradientStart: 'oklch(var(--chart-2) / 0.3)',
+  systemGradientEnd: 'oklch(var(--chart-2) / 0.05)',
 };
 
 // In highcharts-react's effect deps - inline literals would update per render
@@ -35,6 +34,8 @@ export interface ResourceMultiSeries {
   serverId: string;
   serverName: string;
   color: string;
+  /** How long this server's line may go without a sample before it breaks. */
+  gapSeconds: number;
   data: ServerResourceDataPoint[];
 }
 
@@ -43,14 +44,16 @@ interface ServerResourceChartsProps {
   isLoading?: boolean;
   averages?: {
     hostCpu: number | null;
-    processCpu: number;
+    processCpu: number | null;
     hostMemory: number | null;
     processMemory: number;
   } | null;
   /** One per-server line each; host metrics are dropped in this mode */
   multiSeries?: ResourceMultiSeries[];
-  /** Single-view name for the process series (defaults to Plex's) */
+  /** Single-view name for the process series */
   processLabel?: string;
+  /** Single-view counterpart of a series' gapSeconds */
+  gapSeconds?: number;
   clockSkewMs?: number;
 }
 
@@ -59,7 +62,7 @@ interface ResourceChartProps extends Omit<ServerResourceChartsProps, 'averages'>
   icon: React.ReactNode;
   processKey: ProcessKey;
   hostKey: HostKey;
-  processAvg?: number;
+  processAvg?: number | null;
   hostAvg?: number | null;
 }
 
@@ -89,56 +92,63 @@ function ResourceChart({
   isLoading,
   multiSeries,
   processLabel,
+  gapSeconds: gap = SERVER_STATS_CONFIG.GAP_BREAK_SECONDS,
   clockSkewMs = 0,
 }: ResourceChartProps) {
   const { t } = useTranslation(['pages', 'common']);
   const chartRef = useRef<HighchartsReact.RefObject | null>(null);
   const isMulti = !!multiSeries && multiSeries.length > 0;
-  const hasData = isMulti ? multiSeries.some((s) => s.data.length > 0) : !!data?.length;
+  // A server that does not report this metric gets no line and no average, not an empty one
+  const plotted = useMemo(
+    () => (multiSeries ?? []).filter((s) => s.data.some((p) => p[processKey] != null)),
+    [multiSeries, processKey]
+  );
+  const processPlotted = !!data?.some((p) => p[processKey] != null);
+  const hasData = isMulti ? plotted.length > 0 : !!data?.length;
 
   useSlidingWindow(chartRef, clockSkewMs);
 
   const chartOptions = useMemo<Highcharts.Options>(() => {
     if (!hasData) return {};
 
-    const gap = SERVER_STATS_CONFIG.GAP_BREAK_SECONDS;
+    const processSeries: Highcharts.SeriesOptionsType = {
+      type: 'area',
+      ...(processLabel === undefined ? {} : { name: processLabel }),
+      color: COLORS.process,
+      data: withGaps(pointsFor(data ?? [], processKey), gap),
+      fillColor: {
+        linearGradient: { x1: 0, y1: 0, x2: 0, y2: 1 },
+        stops: [
+          [0, COLORS.processGradientStart],
+          [1, COLORS.processGradientEnd],
+        ],
+      },
+    };
+    const systemSeries: Highcharts.SeriesOptionsType = {
+      type: 'area',
+      name: t('dashboard.resources.system'),
+      color: COLORS.system,
+      data: withGaps(pointsFor(data ?? [], hostKey), gap),
+      fillColor: {
+        linearGradient: { x1: 0, y1: 0, x2: 0, y2: 1 },
+        stops: [
+          [0, COLORS.systemGradientStart],
+          [1, COLORS.systemGradientEnd],
+        ],
+      },
+    };
 
     // Host metrics belong to the box: N co-hosted servers, N identical lines
     const series: Highcharts.SeriesOptionsType[] = isMulti
-      ? multiSeries.map((s) => ({
+      ? plotted.map((s) => ({
           type: 'line' as const,
           name: s.serverName,
           color: s.color,
-          data: withGaps(pointsFor(s.data, processKey), gap),
+          data: withGaps(pointsFor(s.data, processKey), s.gapSeconds),
         }))
-      : [
-          {
-            type: 'area',
-            name: processLabel ?? 'Plex Media Server',
-            color: COLORS.process,
-            data: withGaps(pointsFor(data ?? [], processKey), gap),
-            fillColor: {
-              linearGradient: { x1: 0, y1: 0, x2: 0, y2: 1 },
-              stops: [
-                [0, COLORS.processGradientStart],
-                [1, COLORS.processGradientEnd],
-              ],
-            },
-          },
-          {
-            type: 'area',
-            name: t('dashboard.resources.system'),
-            color: COLORS.system,
-            data: withGaps(pointsFor(data ?? [], hostKey), gap),
-            fillColor: {
-              linearGradient: { x1: 0, y1: 0, x2: 0, y2: 1 },
-              stops: [
-                [0, COLORS.systemGradientStart],
-                [1, COLORS.systemGradientEnd],
-              ],
-            },
-          },
-        ];
+      : processPlotted
+        ? [processSeries, systemSeries]
+        : [systemSeries];
 
     const values = series.flatMap((s) =>
       ((s as { data?: [number, number | null][] }).data ?? [])
@@ -168,20 +178,20 @@ function ResourceChart({
         verticalAlign: 'top',
         floating: false,
         itemStyle: {
-          color: 'hsl(var(--muted-foreground))',
+          color: 'oklch(var(--muted-foreground))',
           fontWeight: 'normal',
-          fontSize: '11px',
+          fontSize: '12px',
         },
-        itemHoverStyle: { color: 'hsl(var(--foreground))' },
+        itemHoverStyle: { color: 'oklch(var(--foreground))' },
       },
       xAxis: liveStatsTimeAxis(Date.now() + clockSkewMs),
       yAxis: {
         title: { text: undefined },
         labels: {
-          style: { color: 'hsl(var(--muted-foreground))', fontSize: '10px' },
+          style: { color: 'oklch(var(--muted-foreground))', fontSize: '12px' },
           format: '{value}%',
         },
-        gridLineColor: 'hsl(var(--border) / 0.5)',
+        gridLineColor: 'oklch(var(--border) / 0.5)',
         min: 0,
         max: yMax,
         tickInterval: yMax <= 10 ? 1 : yMax <= 20 ? 5 : 10,
@@ -196,9 +206,9 @@ function ResourceChart({
         area: { threshold: null },
       },
       tooltip: {
-        backgroundColor: 'hsl(var(--popover))',
-        borderColor: 'hsl(var(--border))',
-        style: { color: 'hsl(var(--popover-foreground))', fontSize: '11px' },
+        backgroundColor: 'oklch(var(--popover))',
+        borderColor: 'oklch(var(--border))',
+        style: { color: 'oklch(var(--popover-foreground))', fontSize: '12px' },
         formatter: nearestPointTooltip((y) => `${Math.round(y)}%`),
       },
       series,
@@ -210,7 +220,6 @@ function ResourceChart({
               legend: {
                 align: 'center',
                 layout: 'horizontal',
-                itemStyle: { fontSize: '10px' },
               },
               xAxis: liveStatsTimeAxis(Date.now() + clockSkewMs, true),
             },
@@ -218,7 +227,19 @@ function ResourceChart({
         ],
       },
     };
-  }, [data, processKey, hostKey, multiSeries, isMulti, hasData, processLabel, clockSkewMs, t]);
+  }, [
+    data,
+    processKey,
+    hostKey,
+    plotted,
+    processPlotted,
+    isMulti,
+    hasData,
+    processLabel,
+    gap,
+    clockSkewMs,
+    t,
+  ]);
 
   const header = (
     <CardHeader>
@@ -271,7 +292,7 @@ function ResourceChart({
         />
         <div className="text-muted-foreground mt-1 flex flex-wrap justify-end gap-4 pr-2 text-xs">
           {isMulti ? (
-            multiSeries.map((s) => {
+            plotted.map((s) => {
               const values = s.data.map((p) => p[processKey]).filter((v): v is number => v != null);
               const avg =
                 values.length > 0
@@ -281,7 +302,7 @@ function ResourceChart({
             })
           ) : (
             <>
-              <AverageChip color={COLORS.process} value={processAvg} />
+              {processPlotted && <AverageChip color={COLORS.process} value={processAvg} />}
               <AverageChip color={COLORS.system} value={hostAvg} />
             </>
           )}
@@ -298,9 +319,10 @@ export function ServerResourceCharts({
   averages,
   multiSeries,
   processLabel,
+  gapSeconds,
   clockSkewMs,
 }: ServerResourceChartsProps) {
-  const shared = { data, isLoading, multiSeries, processLabel, clockSkewMs };
+  const shared = { data, isLoading, multiSeries, processLabel, gapSeconds, clockSkewMs };
 
   return (
     <>

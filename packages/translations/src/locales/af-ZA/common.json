@@ -17,6 +17,7 @@
     "signOut": "",
     "continue": "",
     "back": "",
+    "skip": "",
     "next": "",
     "acknowledge": "",
     "dismiss": "",
@@ -161,7 +162,10 @@
     "viewers": "",
     "watchHours": "",
     "completion": "",
-    "serverLegend": ""
+    "serverLegend": "",
+    "profile": "",
+    "profiles": "",
+    "profileRemoved": ""
   },
   "search": {
     "searchUsers": "",

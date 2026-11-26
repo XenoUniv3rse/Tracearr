@@ -17,6 +17,7 @@
     "signOut": "Déconnexion",
     "continue": "Continuer",
     "back": "Retour",
+    "skip": "",
     "next": "Suivant",
     "acknowledge": "Reconnaître",
     "dismiss": "Ignorer",
@@ -161,7 +162,10 @@
     "viewers": "Auditeurs",
     "watchHours": "Heures d'écoute",
     "completion": "Complétion",
-    "serverLegend": "Légende du serveur"
+    "serverLegend": "Légende du serveur",
+    "profile": "",
+    "profiles": "",
+    "profileRemoved": ""
   },
   "search": {
     "searchUsers": "Rechercher des utilisateurs...",

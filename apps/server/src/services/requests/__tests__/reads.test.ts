@@ -3,21 +3,25 @@ import { renderSql } from '../../../test/helpers.js';
 import type { MediaScope } from '../../library/mediaDetailService.js';
 import type { SQL } from 'drizzle-orm';
 
-const { mockDb, watched } = vi.hoisted(() => ({
+const { mockDb, watched, profiles } = vi.hoisted(() => ({
   mockDb: { execute: vi.fn() },
   watched: { resolveWatchedStates: vi.fn(), fetchEpisodeCounts: vi.fn() },
+  profiles: { readCurrentProfiles: vi.fn() },
 }));
 
 vi.mock('../../../db/client.js', () => ({ db: mockDb }));
 vi.mock('../../library/mediaWatchedService.js', () => watched);
 vi.mock('../../settings.js', () => ({ getSetting: vi.fn(async () => null) }));
+vi.mock('../../profiles.js', () => profiles);
 
+import { buildPosterUrl } from '../../imageProxy.js';
 import { listMediaRequests, listUserRequests } from '../reads.js';
 
 const SHOW_ID = '11111111-1111-4111-8111-111111111111';
 const USER_ID = '22222222-2222-4222-8222-222222222222';
 const SERVER_ID = '33333333-3333-4333-8333-333333333333';
 const SERVER_USER_ID = '44444444-4444-4444-8444-444444444444';
+const SERVICE_ID = '55555555-5555-4555-8555-555555555555';
 
 function showScope(): MediaScope {
   return { kind: 'show', aliases: [SHOW_ID], seasonNumber: null, showAliases: [] };
@@ -64,6 +68,7 @@ describe('listMediaRequests', () => {
     vi.clearAllMocks();
     watched.fetchEpisodeCounts.mockResolvedValue(new Map());
     watched.resolveWatchedStates.mockResolvedValue(new Map());
+    profiles.readCurrentProfiles.mockResolvedValue(new Map());
   });
 
   it('narrows a season scope to requests covering that season number', async () => {
@@ -106,6 +111,7 @@ describe('listMediaRequests', () => {
           username: null,
           identity_name: null,
           thumb: null,
+          thumb_server_id: null,
         }),
       ],
     });
@@ -128,6 +134,7 @@ describe('listMediaRequests', () => {
       username: 'remote-person',
       identityName: null,
       thumb: null,
+      thumbServerId: null,
     });
     expect(watched.resolveWatchedStates).toHaveBeenCalledTimes(1);
     expect(watched.resolveWatchedStates).toHaveBeenCalledWith(
@@ -214,6 +221,33 @@ describe('listMediaRequests', () => {
 
     expect(entries[0]?.waitMs).toBeNull();
   });
+
+  it("returns the profile that asked when it is not the account's main one", async () => {
+    mockDb.execute.mockResolvedValue({
+      rows: [mediaRow({ profile_id: 'sp-kid' }), mediaRow({ id: 'req-2', profile_id: 'sp-main' })],
+    });
+    profiles.readCurrentProfiles.mockResolvedValue(
+      new Map([
+        [
+          'sp-kid',
+          { name: 'Kid', nonMainProfile: { name: 'Kid', thumbUrl: null, removed: false } },
+        ],
+        ['sp-main', { name: 'Ana' }],
+      ])
+    );
+
+    const entries = await listMediaRequests({
+      scope: showScope(),
+      serverIds: undefined,
+      rowScope: 'all',
+    });
+
+    expect(profiles.readCurrentProfiles).toHaveBeenCalledTimes(1);
+    expect(profiles.readCurrentProfiles).toHaveBeenCalledWith(mockDb, ['sp-kid', 'sp-main']);
+    expect(lastSql()).toContain('mr.profile_id');
+    expect(entries[0]?.nonMainProfile).toEqual({ name: 'Kid', thumbUrl: null, removed: false });
+    expect(entries[1]?.nonMainProfile).toBeUndefined();
+  });
 });
 
 describe('listUserRequests', () => {
@@ -221,6 +255,7 @@ describe('listUserRequests', () => {
     vi.clearAllMocks();
     watched.fetchEpisodeCounts.mockResolvedValue(new Map());
     watched.resolveWatchedStates.mockResolvedValue(new Map());
+    profiles.readCurrentProfiles.mockResolvedValue(new Map());
   });
 
   function summaryRow(overrides: Record<string, unknown> = {}) {
@@ -269,6 +304,77 @@ describe('listUserRequests', () => {
       mediaType: 'show',
       posterUrl: null,
     });
+  });
+
+  it("returns the profile that asked when it is not the account's main one", async () => {
+    mockDb.execute
+      .mockResolvedValueOnce({
+        rows: [
+          { ...mediaRow({ profile_id: 'sp-kid' }), title: 'X', year: 2020 },
+          { ...mediaRow({ id: 'req-2', profile_id: 'sp-main' }), title: 'Y', year: 2021 },
+        ],
+      })
+      .mockResolvedValueOnce({ rows: [summaryRow({ total: 2 })] })
+      .mockResolvedValueOnce({ rows: [] });
+    profiles.readCurrentProfiles.mockResolvedValue(
+      new Map([
+        [
+          'sp-kid',
+          { name: 'Kid', nonMainProfile: { name: 'Kid', thumbUrl: null, removed: false } },
+        ],
+        ['sp-main', { name: 'Ana' }],
+      ])
+    );
+
+    const result = await listUserRequests({
+      showOthers: true,
+      serverUserIds: [SERVER_USER_ID],
+      serverIds: undefined,
+      page: 1,
+      pageSize: 5,
+    });
+
+    expect(profiles.readCurrentProfiles).toHaveBeenCalledWith(mockDb, ['sp-kid', 'sp-main']);
+    expect(lastSql()).toContain('mr.profile_id');
+    expect(result.data[0]?.nonMainProfile).toEqual({ name: 'Kid', thumbUrl: null, removed: false });
+    expect(result.data[1]?.nonMainProfile).toBeUndefined();
+  });
+
+  async function posterUrlFor(row: Record<string, unknown>) {
+    mockDb.execute
+      .mockResolvedValueOnce({ rows: [{ ...mediaRow(), title: 'X', year: 2020, ...row }] })
+      .mockResolvedValueOnce({ rows: [summaryRow()] })
+      .mockResolvedValueOnce({ rows: [] });
+    const result = await listUserRequests({
+      showOthers: true,
+      serverUserIds: [SERVER_USER_ID],
+      serverIds: undefined,
+      page: 1,
+      pageSize: 5,
+    });
+    return result.data[0]?.media.posterUrl;
+  }
+
+  it("shows the request service's poster while the title is in no library", async () => {
+    const posterUrl = await posterUrlFor({
+      service_id: SERVICE_ID,
+      poster_path: '/cache/images/posters/abc.jpg',
+      poster_server_id: null,
+      poster_thumb_path: null,
+    });
+
+    expect(posterUrl).toBe(buildPosterUrl(SERVICE_ID, '/cache/images/posters/abc.jpg'));
+  });
+
+  it("prefers the library's poster to the request service's", async () => {
+    const posterUrl = await posterUrlFor({
+      service_id: SERVICE_ID,
+      poster_path: '/cache/images/posters/abc.jpg',
+      poster_server_id: SERVER_ID,
+      poster_thumb_path: '/library/metadata/1/thumb/2',
+    });
+
+    expect(posterUrl).toBe(buildPosterUrl(SERVER_ID, '/library/metadata/1/thumb/2'));
   });
 
   it('divides approvals by decided requests', async () => {

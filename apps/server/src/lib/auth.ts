@@ -8,6 +8,7 @@ import {
   genericOAuth,
 } from 'better-auth/plugins';
 import { tryGetCurrentAuthEndpointContext } from '@better-auth/core/context';
+import type { DBTransactionAdapter } from '@better-auth/core/db/adapter';
 import { createAuthMiddleware, APIError, isAPIError } from 'better-auth/api';
 import { expireCookie } from 'better-auth/cookies';
 import type { Redis } from 'ioredis';
@@ -34,8 +35,10 @@ import {
   usableLoginMethods,
 } from './authGuards.js';
 import { oidcConfigured, oidcDiscoveryUrl, oidcEnv } from './oidcEnv.js';
-import { getRedis, closeRedis, INCREMENT_SCRIPT } from './redisShared.js';
+import { getRedis, closeRedis, GET_AND_DELETE_SCRIPT, INCREMENT_SCRIPT } from './redisShared.js';
 import { plexPlugin } from './plexPlugin.js';
+import { siloPlugin } from './siloPlugin.js';
+import { tofaPlugin } from './tofaPlugin.js';
 import { memberLoginPlugin } from './memberLoginPlugin.js';
 import { assertOidcSignInAllowed, linkOidcMember, memberStillValid } from './memberLogin.js';
 import { logoutMemberTokens, revokeSessionsForUsers } from './revoke.js';
@@ -52,11 +55,6 @@ const logger = createLogger('auth');
  * rate-limit bucket or forge session.ipAddress.
  */
 export const CLIENT_IP_HEADER = 'x-tracearr-client-ip';
-
-// Lua instead of GETDEL (6.2+) for the reason INCREMENT_SCRIPT gives.
-const GET_AND_DELETE_SCRIPT = `local value = redis.call('GET', KEYS[1])
-if value then redis.call('DEL', KEYS[1]) end
-return value`;
 
 /**
  * Per-request trusted origins for Better Auth's CSRF origin check.
@@ -116,33 +114,42 @@ function bearerSessionToken(header: string | null | undefined): string | undefin
  * through their media server, never by Tracearr username. The plugin offers
  * no option for this, hence the adapter wrap. Email is narrowed the same way,
  * but only for password sign-in: OIDC matches members by email too.
+ * Plugins look users up through the transaction adapter while a transaction is
+ * open (the username plugin's create hook does), so that adapter is wrapped too.
  */
 function withLoginScopedUsernameLookup(
   factory: ReturnType<typeof drizzleAdapter>
 ): ReturnType<typeof drizzleAdapter> {
   return (options) => {
     const adapter = factory(options);
-    const findOne: typeof adapter.findOne = (data) => {
-      const byEmailForPassword =
-        data.where.some((w) => w.field === 'email') &&
-        tryGetCurrentAuthEndpointContext()?.path === '/sign-in/email';
-      if (
-        data.model === 'user' &&
-        (data.where.some((w) => w.field === 'username') || byEmailForPassword) &&
-        !data.where.some((w) => w.field === 'role')
-      ) {
-        return adapter.findOne({
-          ...data,
-          where: [
-            ...data.where,
-            { field: 'role', operator: 'in', value: [...STAFF_ROLES], connector: 'AND' },
-          ],
-        });
-      }
-      return adapter.findOne(data);
+    return {
+      ...scopeLoginLookups(adapter),
+      transaction: (callback) => adapter.transaction((trx) => callback(scopeLoginLookups(trx))),
     };
-    return { ...adapter, findOne };
   };
+}
+
+function scopeLoginLookups(adapter: DBTransactionAdapter): DBTransactionAdapter {
+  const findOne: typeof adapter.findOne = (data) => {
+    const byEmailForPassword =
+      data.where.some((w) => w.field === 'email') &&
+      tryGetCurrentAuthEndpointContext()?.path === '/sign-in/email';
+    if (
+      data.model === 'user' &&
+      (data.where.some((w) => w.field === 'username') || byEmailForPassword) &&
+      !data.where.some((w) => w.field === 'role')
+    ) {
+      return adapter.findOne({
+        ...data,
+        where: [
+          ...data.where,
+          { field: 'role', operator: 'in', value: [...STAFF_ROLES], connector: 'AND' },
+        ],
+      });
+    }
+    return adapter.findOne(data);
+  };
+  return { ...adapter, findOne };
 }
 
 // The only writes a session viewing as another user may make: leaving, either way.
@@ -346,6 +353,10 @@ function buildAuth(redis: Redis, withOidc: boolean) {
         '/jellyfin/sign-in': { window: 60, max: 10 },
         '/emby/sign-in': { window: 60, max: 10 },
         '/jellyfin/quick-connect/initiate': { window: 60, max: 10 },
+        '/tofa/initiate': { window: 60, max: 10 },
+        '/silo/pair/start': { window: 60, max: 10 },
+        '/silo/sign-in': { window: 60, max: 10 },
+        '/silo/code/initiate': { window: 60, max: 10 },
       },
     },
     databaseHooks: {
@@ -516,6 +527,8 @@ function buildAuth(redis: Redis, withOidc: boolean) {
       adminPlugin({ roles, adminRoles: ['owner'] }),
       bearer(),
       plexPlugin(),
+      tofaPlugin(),
+      siloPlugin(),
       memberLoginPlugin(),
       ...(oidcConfigured && withOidc
         ? [

@@ -13,6 +13,7 @@ import {
   SEVERITY_LEVELS,
   getSeverityPriority,
   formatEpisodeLabel,
+  namesShow,
   fitText,
 } from '@tracearr/shared';
 import { db } from '../db/client.js';
@@ -24,6 +25,7 @@ import { pushEncryptionService } from './pushEncryption.js';
 import { getNetworkSettings } from '../routes/settings.js';
 import { buildPushPosterUrl, buildPushAvatarUrl, buildLogoUrl } from './imageProxy.js';
 import { hashSha256 } from '../utils/hash.js';
+import { getUserDisplayName, nameWithProfile } from './notifications/destinations/sessionText.js';
 import type { NewDevicePayload, TrustChangedPayload } from './notifications/events.js';
 
 const PUSH_PAYLOAD_BYTES = 4096;
@@ -105,19 +107,19 @@ const RECEIPT_MAX_AGE_MS = 60 * 60 * 1000; // 1 hour - receipts older than this 
  * TV Shows: "Show Name - S01E05 Episode Title" or "Show Name - S01E05"
  */
 function formatMediaTitle(session: ActiveSession): string {
-  const { mediaType, mediaTitle, grandparentTitle, seasonNumber, episodeNumber } = session;
+  const { mediaTitle, seasonNumber, episodeNumber } = session;
 
   // For episodes, format as "Show - S01E05 Episode"
-  if (mediaType === 'episode' && grandparentTitle) {
+  if (namesShow(session)) {
     // Fall back to 0 for a genuinely missing season/episode so the notification
     // still shows a code (e.g. "S00E00") instead of dropping it entirely.
     const episodeCode = formatEpisodeLabel(seasonNumber ?? 0, episodeNumber ?? 0) ?? 'S00E00';
 
     // If episode title is different from show title, include it
-    if (mediaTitle && mediaTitle !== grandparentTitle) {
-      return `${grandparentTitle} - ${episodeCode} ${mediaTitle}`;
+    if (mediaTitle && mediaTitle !== session.grandparentTitle) {
+      return `${session.grandparentTitle} - ${episodeCode} ${mediaTitle}`;
     }
-    return `${grandparentTitle} - ${episodeCode}`;
+    return `${session.grandparentTitle} - ${episodeCode}`;
   }
 
   // For movies and other media, just use the title
@@ -709,7 +711,7 @@ export class PushNotificationService {
         subtitle: 'Now Playing',
         body:
           override?.body ??
-          `${session.user.identityName ?? session.user.username}: ${formattedTitle}`,
+          `${nameWithProfile(getUserDisplayName(session), session.nonMainProfile)}: ${formattedTitle}`,
         data: {
           type: 'stream_started',
           sessionId: session.id,
@@ -720,6 +722,7 @@ export class PushNotificationService {
           mediaTitle: session.mediaTitle,
           mediaType: session.mediaType,
           serverId: session.server.id,
+          profile: session.nonMainProfile ?? null,
         },
         channelId: 'sessions',
         categoryId: PUSH_CATEGORY.STREAM,
@@ -781,7 +784,7 @@ export class PushNotificationService {
         subtitle: 'Stream Ended',
         body:
           override?.body ??
-          `${session.user.identityName ?? session.user.username}: ${formattedTitle}`,
+          `${nameWithProfile(getUserDisplayName(session), session.nonMainProfile)}: ${formattedTitle}`,
         data: {
           type: 'stream_stopped',
           sessionId: session.id,
@@ -791,6 +794,7 @@ export class PushNotificationService {
           identityUserId,
           mediaTitle: session.mediaTitle,
           serverId: session.server.id,
+          profile: session.nonMainProfile ?? null,
         },
         channelId: 'sessions',
         categoryId: PUSH_CATEGORY.STREAM,

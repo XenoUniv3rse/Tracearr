@@ -17,6 +17,7 @@
     "signOut": "Odhlásit se",
     "continue": "Pokračovat",
     "back": "Zpět",
+    "skip": "",
     "next": "Další",
     "acknowledge": "Potvrdit",
     "dismiss": "Odmítnout",
@@ -161,7 +162,10 @@
     "viewers": "",
     "watchHours": "",
     "completion": "",
-    "serverLegend": ""
+    "serverLegend": "",
+    "profile": "",
+    "profiles": "",
+    "profileRemoved": ""
   },
   "search": {
     "searchUsers": "Hledat uživatele...",

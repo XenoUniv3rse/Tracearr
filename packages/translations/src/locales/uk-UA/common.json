@@ -17,6 +17,7 @@
     "signOut": "Вийти",
     "continue": "Продовжити",
     "back": "Назад",
+    "skip": "",
     "next": "Далі",
     "acknowledge": "Підтвердити",
     "dismiss": "Відхилити",
@@ -161,7 +162,10 @@
     "viewers": "",
     "watchHours": "",
     "completion": "",
-    "serverLegend": ""
+    "serverLegend": "",
+    "profile": "",
+    "profiles": "",
+    "profileRemoved": ""
   },
   "search": {
     "searchUsers": "Пошук користувачів...",

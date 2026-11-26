@@ -278,6 +278,124 @@ describe('syncUserFromMediaServer', () => {
     expect(result!.created).toBe(false);
     expect(result!.serverUser.username).toBe(mediaUser.username);
   });
+
+  it('keeps the stored picture only when the server says it could not read pictures', async () => {
+    const existing = createMockServerUser({ serverId, externalId: mediaUser.id });
+    vi.mocked(db.select).mockReturnValue({
+      from: vi.fn().mockReturnThis(),
+      where: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockResolvedValue([{ ...existing, user: createMockUser() }]),
+    } as never);
+    const set = vi.fn().mockReturnThis();
+    vi.mocked(db.update).mockReturnValue({
+      set,
+      where: vi.fn().mockReturnThis(),
+      returning: vi.fn().mockResolvedValue([existing]),
+    } as never);
+
+    await syncUserFromMediaServer(serverId, {
+      ...mediaUser,
+      thumb: undefined,
+      picturesUnread: true,
+    });
+    await syncUserFromMediaServer(serverId, {
+      ...mediaUser,
+      cloudIdentityId: 'identity-1',
+      thumb: undefined,
+    });
+
+    expect(set.mock.calls[0]?.[0]).not.toHaveProperty('thumbUrl');
+    expect(set.mock.calls[1]?.[0]).toHaveProperty('thumbUrl', null);
+  });
+
+  it('writes the join date onto an account already stored only when the server reports one', async () => {
+    const existing = createMockServerUser({ serverId, externalId: mediaUser.id, joinedAt: null });
+    vi.mocked(db.select).mockReturnValue({
+      from: vi.fn().mockReturnThis(),
+      where: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockResolvedValue([{ ...existing, user: createMockUser() }]),
+    } as never);
+    const set = vi.fn().mockReturnThis();
+    vi.mocked(db.update).mockReturnValue({
+      set,
+      where: vi.fn().mockReturnThis(),
+      returning: vi.fn().mockResolvedValue([existing]),
+    } as never);
+    const joinedAt = new Date('2026-11-19T01:12:31.344Z');
+
+    await syncUserFromMediaServer(serverId, { ...mediaUser, joinedAt: undefined });
+    await syncUserFromMediaServer(serverId, { ...mediaUser, joinedAt });
+
+    expect(set.mock.calls[0]?.[0]).not.toHaveProperty('joinedAt');
+    expect(set.mock.calls[1]?.[0]).toHaveProperty('joinedAt', joinedAt);
+  });
+
+  it('writes the cloud identity only for accounts that report one', async () => {
+    const existing = createMockServerUser({ serverId, externalId: mediaUser.id });
+    vi.mocked(db.select).mockReturnValue({
+      from: vi.fn().mockReturnThis(),
+      where: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockResolvedValue([{ ...existing, user: createMockUser() }]),
+    } as never);
+    const set = vi.fn().mockReturnThis();
+    vi.mocked(db.update).mockReturnValue({
+      set,
+      where: vi.fn().mockReturnThis(),
+      returning: vi.fn().mockResolvedValue([existing]),
+    } as never);
+
+    await syncUserFromMediaServer(serverId, { ...mediaUser, cloudIdentityId: null });
+    await syncUserFromMediaServer(serverId, mediaUser);
+
+    expect(set.mock.calls[0]?.[0]).toMatchObject({ cloudIdentityId: null });
+    expect(set.mock.calls[1]?.[0]).not.toHaveProperty('cloudIdentityId');
+
+    vi.mocked(db.select).mockReturnValue({
+      from: vi.fn().mockReturnThis(),
+      where: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockResolvedValue([]),
+    } as never);
+    const values = vi.fn().mockReturnThis();
+    vi.mocked(db.transaction).mockImplementation(async (callback) =>
+      callback({
+        select: vi.fn().mockReturnValue({
+          from: vi.fn().mockReturnThis(),
+          where: vi.fn().mockReturnThis(),
+          limit: vi.fn().mockResolvedValue([]),
+        }),
+        insert: vi.fn(() => ({
+          values,
+          returning: vi.fn().mockResolvedValue([createMockUser()]),
+        })),
+      } as never)
+    );
+
+    await syncUserFromMediaServer(serverId, { ...mediaUser, cloudIdentityId: 'identity-1' });
+
+    expect(values.mock.calls[1]?.[0]).toMatchObject({ cloudIdentityId: 'identity-1' });
+  });
+
+  it('reports lost access when tofa clears the cloud identity of an account', async () => {
+    const existing = createMockServerUser({
+      serverId,
+      externalId: mediaUser.id,
+      cloudIdentityId: 'identity-1',
+    });
+    vi.mocked(db.select).mockReturnValue({
+      from: vi.fn().mockReturnThis(),
+      where: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockResolvedValue([{ ...existing, user: createMockUser() }]),
+    } as never);
+    vi.mocked(db.update).mockReturnValue({
+      set: vi.fn().mockReturnThis(),
+      where: vi.fn().mockReturnThis(),
+      returning: vi.fn().mockResolvedValue([{ ...existing, cloudIdentityId: null }]),
+    } as never);
+
+    const result = await syncUserFromMediaServer(serverId, { ...mediaUser, cloudIdentityId: null });
+
+    expect(result?.lostAccess).toBe(true);
+  });
 });
 
 describe('updateUser', () => {
@@ -415,10 +533,10 @@ describe('getServerUserDisplayNames', () => {
     expect(db.select).not.toHaveBeenCalled();
   });
 
-  it('returns id→name map using identityName when present', async () => {
+  it('returns an id→name map of the names the query resolves', async () => {
     const rows = [
-      { id: 'id-1', username: 'alice', identityName: 'Alice Smith' },
-      { id: 'id-2', username: 'bob', identityName: null },
+      { id: 'id-1', name: 'Alice Smith' },
+      { id: 'id-2', name: 'bob' },
     ];
     mockSelectWithLeftJoin(rows);
 
@@ -428,7 +546,7 @@ describe('getServerUserDisplayNames', () => {
   });
 
   it('issues a single query for multiple ids', async () => {
-    mockSelectWithLeftJoin([{ id: 'id-1', username: 'u', identityName: null }]);
+    mockSelectWithLeftJoin([{ id: 'id-1', name: 'u' }]);
 
     await getServerUserDisplayNames(['id-1', 'id-2', 'id-3']);
 
@@ -436,7 +554,7 @@ describe('getServerUserDisplayNames', () => {
   });
 
   it('deduplicates ids before querying', async () => {
-    const chain = mockSelectWithLeftJoin([{ id: 'id-1', username: 'u', identityName: null }]);
+    const chain = mockSelectWithLeftJoin([{ id: 'id-1', name: 'u' }]);
 
     await getServerUserDisplayNames(['id-1', 'id-1', 'id-1']);
 

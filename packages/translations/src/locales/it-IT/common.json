@@ -17,6 +17,7 @@
     "signOut": "Disconnettiti",
     "continue": "Continua",
     "back": "Indietro",
+    "skip": "",
     "next": "Avanti",
     "acknowledge": "Riconosci",
     "dismiss": "Ignora",
@@ -161,7 +162,10 @@
     "viewers": "",
     "watchHours": "",
     "completion": "",
-    "serverLegend": ""
+    "serverLegend": "",
+    "profile": "",
+    "profiles": "",
+    "profileRemoved": ""
   },
   "search": {
     "searchUsers": "Cerca utenti...",

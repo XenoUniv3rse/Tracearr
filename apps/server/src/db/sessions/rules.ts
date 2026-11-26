@@ -1,6 +1,17 @@
 import { sql, type SQL } from 'drizzle-orm';
 import { LOCAL_NETWORK_COUNTRY, TIME_MS } from '@tracearr/shared';
 
+/** geo_country on a session whose client reached tofa through its relay, which hides the address */
+export const RELAYED_COUNTRY = 'Tofa Relay';
+
+/**
+ * A relayed session has no address of its own, nor does one its server listed without one, so
+ * rules that read an address skip both.
+ */
+export function hasNoAddress(row: { ipAddress: string; geoCountry: string | null }): boolean {
+  return !row.ipAddress || row.geoCountry === RELAYED_COUNTRY;
+}
+
 export interface LocalSessionFields {
   isLocal?: boolean | null;
   geoCountry: string | null;
@@ -27,6 +38,16 @@ const LOCAL_LABEL = sql.raw(`'${LOCAL_NETWORK_COUNTRY}'`);
 export function localSessionSql(alias: string): SQL {
   const a = sql.raw(alias);
   return sql`(${a}.is_local IS TRUE OR (${a}.is_local IS NULL AND (${a}.geo_country IS NOT DISTINCT FROM ${LOCAL_LABEL} OR (lower(${a}.geo_city) IS NOT DISTINCT FROM 'local' AND ${a}.geo_lat IS NULL))))`;
+}
+
+/**
+ * The play's profile_id and profile_name over s. Only servers with profiles store either, so
+ * when none in the read's scope has them both are null and never read from compressed chunks.
+ */
+export function profileColumnsSql(hasProfiles: boolean): SQL {
+  return hasProfiles
+    ? sql`s.profile_id, s.profile_name`
+    : sql`NULL::uuid AS profile_id, NULL::text AS profile_name`;
 }
 
 // Count unique plays: COALESCE(reference_id, id) collapses pause/resume chains into one play

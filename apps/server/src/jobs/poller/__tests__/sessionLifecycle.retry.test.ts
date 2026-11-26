@@ -12,7 +12,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import type { EngineAutomation } from '@tracearr/shared';
+import type { EngineAutomation, ServerType } from '@tracearr/shared';
 import {
   createSessionWithRulesAtomic,
   handleMediaChangeAtomic,
@@ -20,6 +20,7 @@ import {
 } from '../sessionLifecycle.js';
 import type { ProcessedSession, SessionCreationInput } from '../types.js';
 import { getWatchedThreshold } from '../../../services/settings.js';
+import { queryChain, renderedWheres } from '../../../test/helpers.js';
 
 // Mock the db module
 vi.mock('../../../db/client.js', () => ({
@@ -29,6 +30,14 @@ vi.mock('../../../db/client.js', () => ({
     transaction: vi.fn(),
   },
 }));
+
+const { mockGetCachedServers } = vi.hoisted(() => ({ mockGetCachedServers: vi.fn() }));
+vi.mock('../database.js', () => ({ getCachedServers: mockGetCachedServers }));
+
+/** The server a stop reads its watched rule from, as the poller's server cache holds it */
+function serverRow(row: { type: string; watchedRulePercent: number | null }) {
+  mockGetCachedServers.mockResolvedValue([{ id: 'server-1', ...row }]);
+}
 
 vi.mock('../../../services/settings.js', () => ({
   getWatchedThreshold: vi.fn().mockResolvedValue(0.85),
@@ -45,6 +54,7 @@ vi.mock('../../../services/automations/events/producers.js', () => ({
 describe('stopSessionAtomic retry logic', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    serverRow({ type: 'plex', watchedRulePercent: null });
   });
 
   it('should retry on DB failure up to IMMEDIATE_RETRIES times', async () => {
@@ -114,11 +124,71 @@ describe('stopSessionAtomic retry logic', () => {
     expect(result.wasUpdated).toBe(false);
     expect(result.needsRetry).toBe(true);
   });
+
+  it('still returns retry data when the server read for the watched rule fails too', async () => {
+    const { db } = await import('../../../db/client.js');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    mockGetCachedServers.mockRejectedValueOnce(new Error('Connection refused'));
+    vi.mocked(db.update).mockImplementation((() => ({
+      set: () => ({
+        where: () => ({
+          returning: async () => {
+            throw new Error('Connection refused');
+          },
+        }),
+      }),
+    })) as never);
+
+    const result = await stopSessionAtomic({
+      session: {
+        id: 'session-1',
+        serverId: 'server-1',
+        mediaType: 'movie',
+        startedAt: new Date(),
+        lastPausedAt: null,
+        pausedDurationMs: 0,
+        progressMs: null,
+        totalDurationMs: 3600000,
+        watched: false,
+      } as Parameters<typeof stopSessionAtomic>[0]['session'],
+      stoppedAt: new Date(),
+    });
+
+    expect(result.needsRetry).toBe(true);
+    expect(getWatchedThreshold).toHaveBeenCalledWith('movie');
+  });
+
+  it('issues one query for a Plex stop, its update, while the server list is cached', async () => {
+    const { db } = await import('../../../db/client.js');
+    vi.mocked(db.update).mockImplementation((() => ({
+      set: () => ({ where: () => ({ returning: async () => [{ id: 'session-1' }] }) }),
+    })) as never);
+
+    await stopSessionAtomic({
+      session: {
+        id: 'session-1',
+        serverId: 'server-1',
+        mediaType: 'movie',
+        startedAt: new Date(),
+        lastPausedAt: null,
+        pausedDurationMs: 0,
+        progressMs: null,
+        totalDurationMs: 3600000,
+        watched: false,
+      } as Parameters<typeof stopSessionAtomic>[0]['session'],
+      stoppedAt: new Date(),
+    });
+
+    expect(db.update).toHaveBeenCalledTimes(1);
+    expect(db.select).not.toHaveBeenCalled();
+    expect(db.transaction).not.toHaveBeenCalled();
+  });
 });
 
 describe('stopSessionAtomic watched threshold wiring', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    serverRow({ type: 'plex', watchedRulePercent: null });
   });
 
   it('resolves the watched threshold from the session media type', async () => {
@@ -177,6 +247,37 @@ describe('stopSessionAtomic watched threshold wiring', () => {
     });
 
     expect(result.watched).toBe(false);
+  });
+
+  it("marks a tofa play watched by tofa's own rule", async () => {
+    const { db } = await import('../../../db/client.js');
+    serverRow({ type: 'tofa', watchedRulePercent: 90 });
+    vi.mocked(db.update).mockImplementation((() => ({
+      set: () => ({
+        where: () => ({
+          returning: async () => [{ id: 'session-1' }],
+        }),
+      }),
+    })) as never);
+
+    // 87% progress after 87s elapsed: watched by the 85% setting, not by tofa's 90%.
+    const result = await stopSessionAtomic({
+      session: {
+        id: 'session-1',
+        serverId: 'server-1',
+        mediaType: 'movie',
+        startedAt: new Date(Date.now() - 87000),
+        lastPausedAt: null,
+        pausedDurationMs: 0,
+        progressMs: 87000,
+        totalDurationMs: 100000,
+        watched: false,
+      } as Parameters<typeof stopSessionAtomic>[0]['session'],
+      stoppedAt: new Date(),
+    });
+
+    expect(result.watched).toBe(false);
+    expect(getWatchedThreshold).not.toHaveBeenCalled();
   });
 });
 
@@ -291,6 +392,24 @@ describe('stopSessionAtomic session.stopped dispatch', () => {
   });
 });
 
+const serverUser = {
+  id: 'su-1',
+  userId: 'u-1',
+  username: 'connor',
+  thumbUrl: null,
+  identityName: null,
+  trustScore: 100,
+  lastActivityAt: null,
+  createdAt: new Date('2026-01-01'),
+  identityServerUserIds: ['su-1'],
+};
+const ruleContext = {
+  geo: {} as SessionCreationInput['geo'],
+  activeAutomations: [] as EngineAutomation[],
+  activeSessions: [],
+  recentSessions: [],
+};
+
 describe('a continuation stop is not a stream ending', () => {
   const existingRow = {
     id: 'session-1',
@@ -310,23 +429,6 @@ describe('a continuation stop is not a stream ending', () => {
 
   const processed = { ratingKey: 'rk-2', deviceId: 'device-1', progressMs: 0 } as ProcessedSession;
   const server = { id: 'server-1', name: 'Test Plex', type: 'plex' as const };
-  const serverUser = {
-    id: 'su-1',
-    userId: 'u-1',
-    username: 'connor',
-    thumbUrl: null,
-    identityName: null,
-    trustScore: 100,
-    lastActivityAt: null,
-    createdAt: new Date('2026-01-01'),
-    identityServerUserIds: ['su-1'],
-  };
-  const ruleContext = {
-    geo: {} as SessionCreationInput['geo'],
-    activeAutomations: [] as EngineAutomation[],
-    activeSessions: [],
-    recentSessions: [],
-  };
 
   /** The create path is driven only as far as the stop: the step after it throws on purpose. */
   function mockDb(rows: unknown[][]) {
@@ -396,5 +498,51 @@ describe('a continuation stop is not a stream ending', () => {
       expect.any(Date),
       'media_change'
     );
+  });
+});
+
+describe('chain lookups', () => {
+  /** The WHERE of the quality-change and resume lookups for a play on a server of this type */
+  async function lookupWheres(type: ServerType, profileId: string | null): Promise<string[]> {
+    const { db } = await import('../../../db/client.js');
+    const chains: ReturnType<typeof queryChain>[] = [];
+    vi.mocked(db.select).mockImplementation(() => {
+      const chain = queryChain(vi.fn, []);
+      chains.push(chain);
+      return chain;
+    });
+    vi.mocked(db.transaction).mockRejectedValue(new Error('past the lookups'));
+
+    await expect(
+      createSessionWithRulesAtomic({
+        processed: {
+          ratingKey: 'rk-1',
+          deviceId: 'device-1',
+          progressMs: 0,
+          profileId,
+        } as ProcessedSession,
+        server: { id: 'server-1', name: 'Server', type },
+        serverUser,
+        ...ruleContext,
+      })
+    ).rejects.toThrow('past the lookups');
+    return renderedWheres(chains);
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('match the profile only on a server with profiles', async () => {
+    const plex = await lookupWheres('plex', null);
+    expect(plex).toHaveLength(2);
+    for (const where of plex) expect(where).not.toContain('profile_id');
+
+    const tofa = await lookupWheres('tofa', 'profile-1');
+    expect(tofa).toHaveLength(2);
+    for (const where of tofa) expect(where).toContain('sessions.profile_id =');
+
+    const unprofiled = await lookupWheres('tofa', null);
+    for (const where of unprofiled) expect(where).toContain('sessions.profile_id is null');
   });
 });

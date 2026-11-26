@@ -1,7 +1,8 @@
 /**
- * Live server stats (CPU/RAM and bandwidth). Plex is fetched behind a short
- * Redis cache; Jellyfin/Emby arrive as SSE plugin events into a rolling
- * buffer, so their charts empty when a plugin goes quiet.
+ * Live server stats (CPU/RAM and bandwidth). Plex and tofa are fetched behind a
+ * short Redis cache; Jellyfin/Emby arrive as SSE plugin events into a rolling
+ * buffer, so their charts empty when a plugin goes quiet. Silo's readings are
+ * fetched like tofa's and kept in the same buffer, one point per Silo sample.
  */
 
 import type { Redis } from 'ioredis';
@@ -18,6 +19,10 @@ import {
 import type { ServerResourceDataPoint } from '@tracearr/shared';
 import { PlexClient } from './mediaServer/plex/client.js';
 import type { PlexBandwidthStats, PlexStatisticsDataPoint } from './mediaServer/plex/parser.js';
+import { SiloClient } from './mediaServer/silo/client.js';
+import { parseSiloResources } from './mediaServer/silo/parser.js';
+import { TofaClient } from './mediaServer/tofa/client.js';
+import { parseTofaMetrics } from './mediaServer/tofa/parser.js';
 
 interface ServerRow {
   id: string;
@@ -26,7 +31,7 @@ interface ServerRow {
   token: string;
 }
 
-type PlexServerRow = Omit<ServerRow, 'type'>;
+type ServerConnection = Omit<ServerRow, 'type'>;
 
 export interface PluginStatsSample {
   at: number;
@@ -82,7 +87,7 @@ async function cachedFetch<T>(
 
 export async function getServerResourceStats(
   redis: Redis,
-  server: PlexServerRow
+  server: ServerConnection
 ): Promise<PlexStatisticsDataPoint[]> {
   return cachedFetch(
     redis,
@@ -97,7 +102,7 @@ export async function getServerResourceStats(
 
 export async function getServerBandwidthStats(
   redis: Redis,
-  server: PlexServerRow
+  server: ServerConnection
 ): Promise<PlexBandwidthStats> {
   return cachedFetch(
     redis,
@@ -170,15 +175,21 @@ export async function recordServerStatsSample(
 
   // Re-stamp with our clock - the plugin sends its host's, and a drifting
   // host shifts its whole line against the others
-  const point: ServerResourceDataPoint = {
+  await pushServerStatsPoint(redis, serverId, {
     at: Math.floor(Date.now() / 1000),
     timespan: PLUGIN_SAMPLE_INTERVAL_SECONDS,
     hostCpuUtilization: sample.hostCpuUtilization,
     processCpuUtilization: sample.processCpuUtilization,
     hostMemoryUtilization: sample.hostMemoryUtilization,
     processMemoryUtilization: sample.processMemoryUtilization,
-  };
+  });
+}
 
+async function pushServerStatsPoint(
+  redis: Redis,
+  serverId: string,
+  point: ServerResourceDataPoint
+): Promise<void> {
   const key = REDIS_KEYS.SERVER_STATS_SAMPLES(serverId);
   try {
     // Best-effort: calls are concurrent, so a race can still let both
@@ -217,9 +228,9 @@ export async function getPluginServerStats(
 // Past this, the gap is a wrong clock rather than sampling lag
 const MAX_PLAUSIBLE_LAG_SECONDS = 15;
 
-/** Seconds to shift a Plex server's timestamps onto our clock. Zero when the
+/** Seconds to shift a server's timestamps onto our clock. Zero when the
  *  gap reads as sampling lag, so a synced server keeps its own timestamps. */
-export function plexClockShift(...series: { at: number }[][]): number {
+export function serverClockShift(...series: { at: number }[][]): number {
   const newest = newestAt(...series);
   if (newest === 0) return 0;
 
@@ -237,19 +248,27 @@ export async function getServerLiveStats(redis: Redis, server: ServerRow) {
     case 'plexStatistics':
       return getPlexLiveStats(redis, server);
     case 'ssePlugin':
-      return {
-        statistics: await getPluginServerStats(redis, server.id),
-        bandwidth: [],
-        bandwidthSamples: [],
-        bandwidthAccounts: [],
-        bandwidthDevices: [],
-      };
+      return getBufferedLiveStats(redis, server.id);
+    case 'tofaMetrics':
+      return getTofaLiveStats(redis, server);
+    case 'siloResources':
+      return getSiloLiveStats(redis, server);
     default:
       return assertNever(hostStats);
   }
 }
 
-async function getPlexLiveStats(redis: Redis, server: PlexServerRow) {
+async function getBufferedLiveStats(redis: Redis, serverId: string) {
+  return {
+    statistics: await getPluginServerStats(redis, serverId),
+    bandwidth: [],
+    bandwidthSamples: [],
+    bandwidthAccounts: [],
+    bandwidthDevices: [],
+  };
+}
+
+async function getPlexLiveStats(redis: Redis, server: ServerConnection) {
   const [statistics, bandwidthStats] = await Promise.all([
     getServerResourceStats(redis, server),
     getServerBandwidthStats(redis, server),
@@ -257,7 +276,7 @@ async function getPlexLiveStats(redis: Redis, server: PlexServerRow) {
 
   // One absolute axis for every server, so an unsynced Plex box would draw
   // off it entirely. After the cache, so the shift is fresh.
-  const shift = plexClockShift(statistics, bandwidthStats.points);
+  const shift = serverClockShift(statistics, bandwidthStats.points);
 
   return {
     statistics: shiftPoints(statistics, shift),
@@ -266,4 +285,49 @@ async function getPlexLiveStats(redis: Redis, server: PlexServerRow) {
     bandwidthAccounts: bandwidthStats.accounts,
     bandwidthDevices: bandwidthStats.devices,
   };
+}
+
+// tofa keeps its own recent samples. Its network counters are host-wide, not stream traffic,
+// so the bandwidth chart stays empty as it does for Jellyfin and Emby.
+async function getTofaLiveStats(redis: Redis, server: ServerConnection) {
+  const statistics = await cachedFetch(
+    redis,
+    REDIS_KEYS.SERVER_STATS_RESOURCES(server.id),
+    CACHE_TTL.SERVER_STATS_RESOURCES,
+    async () =>
+      parseTofaMetrics(
+        await new TofaClient({ url: server.url, token: server.token }).getMetrics(),
+        liveStatsRetentionSeconds(SERVER_STATS_CONFIG.WINDOW_SECONDS)
+      )
+  );
+
+  return {
+    statistics: shiftPoints(statistics, serverClockShift(statistics)),
+    bandwidth: [],
+    bandwidthSamples: [],
+    bandwidthAccounts: [],
+    bandwidthDevices: [],
+  };
+}
+
+// Silo keeps only its latest sample, so each one read becomes a point in the plugin buffer. It
+// is placed at Silo's own sample time, so the same sample read twice lands on one second and
+// the buffer keeps it once.
+async function getSiloLiveStats(redis: Redis, server: ServerConnection) {
+  const body = await cachedFetch(
+    redis,
+    REDIS_KEYS.SERVER_STATS_RESOURCES(server.id),
+    CACHE_TTL.SERVER_STATS_RESOURCES,
+    () => new SiloClient({ url: server.url, token: server.token }).getSystemResources()
+  );
+  const point = parseSiloResources(body);
+  if (point) {
+    await pushServerStatsPoint(redis, server.id, {
+      ...point,
+      at: point.at + serverClockShift([point]),
+      timespan: body.attribution?.sample_interval_seconds ?? 5,
+    });
+  }
+
+  return getBufferedLiveStats(redis, server.id);
 }

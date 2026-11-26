@@ -1,8 +1,9 @@
 /**
- * Server management routes - CRUD for Plex/Jellyfin/Emby servers
+ * Server management routes - CRUD for media servers
  */
 
 import type { FastifyPluginAsync, FastifyReply } from 'fastify';
+import { APIError } from 'better-auth/api';
 import { eq, inArray, and, isNull } from 'drizzle-orm';
 import {
   createServerSchema,
@@ -19,24 +20,52 @@ import {
 } from '@tracearr/shared';
 import { db } from '../db/client.js';
 import { servers, plexAccounts, serverUsers, users } from '../db/schema.js';
-import { nonOwnerMayLoginThrough } from '../lib/authGuards.js';
+import {
+  assertOwnerKeepsALoginAfter,
+  nonOwnerMayLoginThrough,
+  type ServerAccountChange,
+} from '../lib/authGuards.js';
 import { revokeUnlessStillIn } from '../lib/revoke.js';
-import { PlexClient, JellyfinClient, verifyServerAdmin } from '../services/mediaServer/index.js';
+import {
+  PlexClient,
+  JellyfinClient,
+  createMediaServerClient,
+  verifyServerAdmin,
+} from '../services/mediaServer/index.js';
+import { readServerFacts } from '../services/mediaServer/byServerType.js';
 import { getServerLiveStats, getServerResourceStats } from '../services/serverLiveStats.js';
+import {
+  connectedServerConflict,
+  createServer,
+  startAddedServer,
+} from '../services/serverCreate.js';
+import { verifyServerChange } from '../services/serverChange.js';
+import { deleteServer } from '../services/serverDelete.js';
 import { syncServer } from '../services/sync.js';
 import { sseManager } from '../services/sseManager.js';
 import { getCacheService } from '../services/cache.js';
 import { markServerHistorical, resumeServer } from '../services/historicalServers.js';
 import { liveServerCondition, HISTORICAL_EDIT_MESSAGE } from '../services/liveServers.js';
-import { rebuildAutoSyncSchedules, enqueueLibrarySync } from '../jobs/librarySyncQueue.js';
+import { enqueueLibrarySync, rebuildAutoSyncSchedules } from '../jobs/librarySyncQueue.js';
 import { installedVersionOf } from '../jobs/serverUpdateChecker.js';
 import { publishServersChanged } from '../jobs/poller/database.js';
-import { readServerIdentity, sharesKnownUsers } from '../services/serverIdentity.js';
-import { getSetting, rearmImportedHistoryLink } from '../services/settings.js';
+import { followServerOnBuiltInRequestService } from '../services/requests/store.js';
+import { getSetting } from '../services/settings.js';
 import { buildServerAccessCondition, hasServerAccess } from '../utils/serverFiltering.js';
 import { serverOrderBy } from '../utils/serverOrder.js';
 
-// Plex never reports INVALID_KEY, so one mapping serves all three server types.
+async function ownerLockout(change: ServerAccountChange): Promise<string | null> {
+  try {
+    await assertOwnerKeepsALoginAfter(change);
+    return null;
+  } catch (err) {
+    if (err instanceof APIError) return err.message;
+    throw err;
+  }
+}
+
+// One mapping serves every server type: Plex never reports INVALID_KEY, and the codes no
+// mapping names (NOT_ADMIN, Silo's MISSING_SCOPES) answer 403 with the server's message.
 function replyAdminCheckFailure(reply: FastifyReply, check: { code: string; message: string }) {
   if (check.code === JellyfinClient.AdminVerifyError.CONNECTION_FAILED) {
     return reply.serviceUnavailable(check.message);
@@ -73,6 +102,7 @@ export const serverRoutes: FastifyPluginAsync = async (app) => {
         latestVersion: servers.latestVersion,
         historicalAt: servers.historicalAt,
         allowMemberLogin: servers.allowMemberLogin,
+        canStopStreams: servers.canStopStreams,
         librarySyncEnabled: servers.librarySyncEnabled,
         createdAt: servers.createdAt,
         updatedAt: servers.updatedAt,
@@ -121,7 +151,6 @@ export const serverRoutes: FastifyPluginAsync = async (app) => {
 
   /**
    * POST /servers - Add a new server
-   * Encrypts the token before storage
    */
   app.post('/', writeServers, async (request, reply) => {
     const body = createServerSchema.safeParse(request.body);
@@ -137,10 +166,7 @@ export const serverRoutes: FastifyPluginAsync = async (app) => {
       return reply.forbidden('Only server owners can add servers');
     }
 
-    // Check if server already exists
-    const existing = await db.select().from(servers).where(eq(servers.url, url)).limit(1);
-
-    if (existing.length > 0) {
+    if (await connectedServerConflict(type, url, null)) {
       return reply.conflict('A server with this URL already exists');
     }
 
@@ -153,8 +179,17 @@ export const serverRoutes: FastifyPluginAsync = async (app) => {
     }
     if (!adminCheck.success) return replyAdminCheckFailure(reply, adminCheck);
 
+    let serverFacts: Awaited<ReturnType<typeof readServerFacts>>;
+    try {
+      serverFacts = await readServerFacts(type, url, token);
+    } catch (error) {
+      app.log.error({ err: error }, 'Failed to read server settings');
+      return reply.badRequest('Could not read the API key scopes from the server.');
+    }
+
     // For Plex servers, find the owning plex account to set plexAccountId
     let plexAccountId: string | undefined;
+    let machineIdentifier: string | null = null;
     switch (type) {
       case 'plex':
         try {
@@ -175,6 +210,23 @@ export const serverRoutes: FastifyPluginAsync = async (app) => {
           app.log.debug('Could not link Plex server to account at creation time');
         }
         break;
+      case 'tofa':
+      case 'silo':
+        // Stored now because tofa cloud's Add server reads it, and either server may already
+        // be connected at another address; both report the same identity at every address.
+        try {
+          machineIdentifier = await createMediaServerClient({
+            type,
+            url,
+            token,
+          }).getServerIdentity();
+        } catch {
+          app.log.debug({ type }, 'Could not read the server identity at creation time');
+        }
+        if (machineIdentifier && (await connectedServerConflict(type, url, machineIdentifier))) {
+          return reply.conflict('This server is already connected');
+        }
+        break;
       case 'jellyfin':
       case 'emby':
         break;
@@ -182,74 +234,17 @@ export const serverRoutes: FastifyPluginAsync = async (app) => {
         assertNever(type);
     }
 
-    // Auto-assign a color based on server type and already-used colors
-    const existingColors = await db.select({ color: servers.color }).from(servers);
-    const color = pickServerColor(
+    const { server, requestServiceIds } = await createServer({
+      name,
       type,
-      existingColors.map((s) => s.color)
-    );
-
-    // Save server with plain text token (DB is localhost-only)
-    const inserted = await db
-      .insert(servers)
-      .values({
-        name,
-        type,
-        url,
-        publicUrl: publicUrl ?? null,
-        token,
-        color,
-        plexAccountId, // Links Plex servers to their owning account (undefined for non-Plex)
-      })
-      .returning({
-        id: servers.id,
-        name: servers.name,
-        type: servers.type,
-        url: servers.url,
-        publicUrl: servers.publicUrl,
-        color: servers.color,
-        historicalAt: servers.historicalAt,
-        createdAt: servers.createdAt,
-        updatedAt: servers.updatedAt,
-      });
-
-    const server = inserted[0];
-    if (!server) {
-      return reply.internalServerError('Failed to create server');
-    }
-
-    await publishServersChanged();
-    rebuildAutoSyncSchedules().catch((error: unknown) => {
-      app.log.error(
-        { err: error, serverId: server.id },
-        'Auto-sync schedule failed for new server'
-      );
+      url,
+      token,
+      publicUrl,
+      plexAccountId,
+      machineIdentifier,
+      facts: serverFacts,
     });
-
-    if (SERVER_PROFILES[server.type].linksImportedHistory) {
-      await rearmImportedHistoryLink({ keepProviderPass: false });
-    }
-
-    // Auto-sync users and libraries in background
-    syncServer(server.id, { syncUsers: true, syncLibraries: true })
-      .then((result) => {
-        app.log.info(
-          {
-            serverId: server.id,
-            usersAdded: result.usersAdded,
-            librariesSynced: result.librariesSynced,
-          },
-          'Auto-sync completed for new server'
-        );
-      })
-      .catch((error: unknown) => {
-        app.log.error({ err: error, serverId: server.id }, 'Auto-sync failed for new server');
-      });
-
-    // Start realtime (SSE) connection in background
-    sseManager.refresh().catch((error: unknown) => {
-      app.log.error({ err: error, serverId: server.id }, 'SSE refresh failed for new server');
-    });
+    await startAddedServer(server, requestServiceIds);
 
     return reply.status(201).send(server);
   });
@@ -314,9 +309,18 @@ export const serverRoutes: FastifyPluginAsync = async (app) => {
         break;
       case 'jellyfin':
       case 'emby':
+      case 'tofa':
+      case 'silo':
         break;
       default:
         assertNever(server.type);
+    }
+
+    const profile = SERVER_PROFILES[server.type];
+    if (newAllowMemberLogin === true && profile.memberSignIn === 'unavailable') {
+      return reply.badRequest(
+        `${profile.displayName} has no sign-in Tracearr can call, so members cannot sign in through it`
+      );
     }
 
     const same = <T>(next: T | undefined, current: T): boolean =>
@@ -341,6 +345,7 @@ export const serverRoutes: FastifyPluginAsync = async (app) => {
         color: server.color,
         historicalAt: server.historicalAt,
         allowMemberLogin: server.allowMemberLogin,
+        canStopStreams: server.canStopStreams,
         librarySyncEnabled: server.librarySyncEnabled,
         createdAt: server.createdAt,
         updatedAt: server.updatedAt,
@@ -356,73 +361,21 @@ export const serverRoutes: FastifyPluginAsync = async (app) => {
     const token = newApiKey ?? server.token;
 
     let backfilledIdentity: string | undefined;
+    let serverFacts: Awaited<ReturnType<typeof readServerFacts>> = {};
 
     if (urlChanging || keyChanging) {
-      // For Plex servers: Validate machineIdentifier if provided
-      switch (server.type) {
-        case 'plex':
-          if (
-            clientIdentifier &&
-            server.machineIdentifier &&
-            server.machineIdentifier !== clientIdentifier
-          ) {
-            return reply.badRequest(
-              'Server mismatch: The selected connection belongs to a different server. ' +
-                'Please select a connection for the correct server.'
-            );
-          }
-          break;
-        case 'jellyfin':
-        case 'emby':
-          break;
-        default:
-          assertNever(server.type);
-      }
-
-      let adminCheck: Awaited<ReturnType<typeof verifyServerAdmin>>;
-      try {
-        adminCheck = await verifyServerAdmin(server.type, token, targetUrl);
-      } catch (error) {
-        app.log.error({ err: error, serverId: id, url: targetUrl }, 'Failed to verify server');
-        return reply.badRequest(
-          'Failed to connect to the server. Please verify the URL and API key are correct.'
-        );
-      }
-      if (!adminCheck.success) return replyAdminCheckFailure(reply, adminCheck);
-
-      const target = { id, type: server.type, url: targetUrl, token };
-      const expectedIdentity =
-        server.machineIdentifier ?? (await readServerIdentity(server).catch(() => null));
-
-      const reachedIdentity = await readServerIdentity(target).catch((error: unknown) => {
-        app.log.error(
-          { err: error, serverId: id, url: targetUrl },
-          'Failed to read server identity'
-        );
-        return null;
+      const change = await verifyServerChange(server, {
+        url: targetUrl,
+        token,
+        clientIdentifier,
       });
-      if (reachedIdentity === null) {
-        return reply.badRequest('Could not read which server answers at that address.');
+      if (!change.ok) {
+        return change.code
+          ? replyAdminCheckFailure(reply, { code: change.code, message: change.message })
+          : reply.badRequest(change.message);
       }
-
-      if (expectedIdentity) {
-        if (reachedIdentity !== expectedIdentity) {
-          return reply.badRequest(
-            'That address or API key reaches a different server. A server can only be pointed at itself.'
-          );
-        }
-      } else {
-        const sameUsers = await sharesKnownUsers(target).catch((error: unknown) => {
-          app.log.error({ err: error, serverId: id, url: targetUrl }, 'Failed to compare users');
-          return false;
-        });
-        if (!sameUsers) {
-          return reply.badRequest(
-            'Tracearr has no record of which server this is, cannot reach it with the saved address and key, and finds none of its users at the new address, so it cannot confirm the change points at the same server.'
-          );
-        }
-      }
-      if (!server.machineIdentifier) backfilledIdentity = reachedIdentity;
+      serverFacts = change.facts;
+      backfilledIdentity = change.backfilledIdentity;
     }
 
     const updatePayload: {
@@ -431,26 +384,30 @@ export const serverRoutes: FastifyPluginAsync = async (app) => {
       color?: string | null;
       publicUrl?: string | null;
       token?: string;
+      apiKeyId?: null;
       machineIdentifier?: string;
       allowMemberLogin?: boolean;
+      canStopStreams?: boolean;
+      watchedRulePercent?: number | null;
       librarySyncEnabled?: boolean;
       updatedAt: Date;
-    } = { updatedAt: new Date() };
+    } = { ...serverFacts, updatedAt: new Date() };
     if (backfilledIdentity !== undefined) updatePayload.machineIdentifier = backfilledIdentity;
     if (newName !== undefined) updatePayload.name = newName;
     if (newUrl !== undefined) updatePayload.url = newUrl;
     if (newColor !== undefined) updatePayload.color = newColor;
     if (newPublicUrl !== undefined) updatePayload.publicUrl = newPublicUrl;
-    if (newApiKey !== undefined) updatePayload.token = newApiKey;
+    if (newApiKey !== undefined) {
+      updatePayload.token = newApiKey;
+      // A pasted key is not one Tracearr made, so there is no key id to delete it by
+      updatePayload.apiKeyId = null;
+    }
     if (newAllowMemberLogin !== undefined) updatePayload.allowMemberLogin = newAllowMemberLogin;
     if (newLibrarySyncEnabled !== undefined)
       updatePayload.librarySyncEnabled = newLibrarySyncEnabled;
 
-    const updated = await db
-      .update(servers)
-      .set(updatePayload)
-      .where(eq(servers.id, id))
-      .returning({
+    const updated = await db.transaction(async (tx) => {
+      const rows = await tx.update(servers).set(updatePayload).where(eq(servers.id, id)).returning({
         id: servers.id,
         name: servers.name,
         type: servers.type,
@@ -459,10 +416,19 @@ export const serverRoutes: FastifyPluginAsync = async (app) => {
         color: servers.color,
         historicalAt: servers.historicalAt,
         allowMemberLogin: servers.allowMemberLogin,
+        canStopStreams: servers.canStopStreams,
         librarySyncEnabled: servers.librarySyncEnabled,
         createdAt: servers.createdAt,
         updatedAt: servers.updatedAt,
       });
+      if (
+        SERVER_PROFILES[server.type].builtInRequests &&
+        (newName !== undefined || newUrl !== undefined)
+      ) {
+        await followServerOnBuiltInRequestService(tx, id);
+      }
+      return rows;
+    });
 
     const result = updated[0];
     if (!result) {
@@ -620,15 +586,10 @@ export const serverRoutes: FastifyPluginAsync = async (app) => {
       return reply.notFound('Server not found');
     }
 
-    // Delete server (cascade will handle related records)
-    await db.delete(servers).where(eq(servers.id, id));
-    await publishServersChanged();
+    const lockout = await ownerLockout({ kind: 'deleteServer', serverId: id });
+    if (lockout) return reply.badRequest(lockout);
 
-    // Tear down the server's SSE connection in background
-    sseManager.refresh().catch((error: unknown) => {
-      app.log.error({ err: error, serverId: id }, 'SSE refresh failed after server delete');
-    });
-
+    await deleteServer(id, app.redis);
     return { success: true };
   });
 
@@ -672,7 +633,7 @@ export const serverRoutes: FastifyPluginAsync = async (app) => {
       // Also trigger full library sync (items/episodes) in background
       let librarySyncJobId: string | null = null;
       try {
-        librarySyncJobId = await enqueueLibrarySync(id, 'manual', authUser.userId);
+        librarySyncJobId = await enqueueLibrarySync(id, 'manual', { userId: authUser.userId });
         app.log.info({ serverId: id, jobId: librarySyncJobId }, 'Library sync job enqueued');
       } catch (err) {
         // Don't fail the whole sync if library sync can't be queued
@@ -719,6 +680,11 @@ export const serverRoutes: FastifyPluginAsync = async (app) => {
     const [server] = await db.select().from(servers).where(eq(servers.id, params.data.id)).limit(1);
     if (!server) {
       return reply.notFound('Server not found');
+    }
+
+    if (body.data.historical) {
+      const lockout = await ownerLockout({ kind: 'retireServer', serverId: server.id });
+      if (lockout) return reply.badRequest(lockout);
     }
 
     const updated = body.data.historical
@@ -884,7 +850,7 @@ export const serverRoutes: FastifyPluginAsync = async (app) => {
    * GET /servers/connection-status - Live SSE plugin connection state per server
    *
    * Returns per-server realtime/polling mode. Status is ephemeral runtime truth
-   * mirrored in Redis with a TTL — not persisted to the database. Servers with
+   * mirrored in Redis with a TTL, not persisted to the database. Servers with
    * no cached status are reported as polling (safe default).
    */
   app.get('/connection-status', readServers, async (request) => {
@@ -911,7 +877,7 @@ export const serverRoutes: FastifyPluginAsync = async (app) => {
         }
       }
 
-      // No cached status yet — default to polling (safe)
+      // No cached status yet, so default to polling (safe)
       result.push({
         serverId: server.id,
         serverName: server.name,

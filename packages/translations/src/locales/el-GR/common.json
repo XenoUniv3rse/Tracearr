@@ -17,6 +17,7 @@
     "signOut": "Αποσύνδεση",
     "continue": "Συνέχεια",
     "back": "Πίσω",
+    "skip": "",
     "next": "Επόμενο",
     "acknowledge": "Αναγνώριση",
     "dismiss": "Απόρριψη",
@@ -161,7 +162,10 @@
     "viewers": "",
     "watchHours": "",
     "completion": "",
-    "serverLegend": ""
+    "serverLegend": "",
+    "profile": "",
+    "profiles": "",
+    "profileRemoved": ""
   },
   "search": {
     "searchUsers": "Αναζήτηση χρηστη...",

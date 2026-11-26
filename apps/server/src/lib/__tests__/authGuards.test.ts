@@ -23,9 +23,11 @@ vi.mock('../../db/client.js', () => ({ db: { select: vi.fn(), update: vi.fn() } 
 import { getOwnerUser } from '../../services/userService.js';
 import { getSetting } from '../../services/settings.js';
 import { isClaimCodeEnabled, validateClaimCode } from '../../utils/claimCode.js';
+import { SERVER_PROFILES, SERVER_TYPES } from '@tracearr/shared';
 import {
   MEMBER_LOGIN_REFUSED,
   MEMBER_NOT_PERMITTED,
+  SERVER_ACCOUNT_SIGN_IN_TYPES,
   assertSignupAllowed,
   assertClaimCode,
   assertUserCanLogin,
@@ -60,11 +62,14 @@ function queueSelects(...results: unknown[][]) {
   });
 }
 
-function loginMethods(methods: Partial<Record<'local' | 'plex' | 'oidc' | 'member', boolean>>) {
+function loginMethods(
+  methods: Partial<Record<'local' | 'plex' | 'oidc' | 'tofa' | 'member', boolean>>
+) {
   vi.mocked(getSetting).mockResolvedValue({
     local: true,
     plex: true,
     oidc: true,
+    tofa: true,
     member: true,
     ...methods,
   } as never);
@@ -307,7 +312,9 @@ describe('canMemberLogin', () => {
 
 describe('usableLoginMethods', () => {
   // Select order: member-login server, any credential password, then the owner's credential row.
-  const creds = (password: boolean, plex: boolean, oidc: boolean) => [{ password, plex, oidc }];
+  const creds = (password: boolean, plex: boolean, oidc: boolean, tofa = false) => [
+    { password, plex, oidc, tofa },
+  ];
 
   beforeEach(() => {
     vi.mocked(getOwnerUser).mockResolvedValue(OWNER as never);
@@ -366,14 +373,15 @@ describe('usableLoginMethods', () => {
     expect(db.select).toHaveBeenCalledTimes(3);
   });
 
-  it("ignores the switches for the owner's password and plex when they leave the owner no way in", async () => {
+  it("ignores the switches for the owner's password, plex and tofa when they leave the owner no way in", async () => {
     oidc.configured = false;
-    loginMethods({ local: false, plex: false, oidc: true });
-    queueSelects([], [{ id: 'cred' }], creds(true, true, true));
+    loginMethods({ local: false, plex: false, oidc: true, tofa: false });
+    queueSelects([], [{ id: 'cred' }], creds(true, true, true, true));
     expect(await usableLoginMethods()).toEqual({
       local: true,
       plex: true,
       oidc: false,
+      tofa: true,
       member: false,
     });
   });
@@ -431,10 +439,28 @@ describe('assertOwnerKeepsALoginMethod', () => {
     );
   });
 
+  it("refuses to turn off tofa when it is the owner's only way in", async () => {
+    queueSelects([{ password: false, plex: false, oidc: false, tofa: true }]);
+    await expect(assertOwnerKeepsALoginMethod({ tofa: false })).rejects.toMatchObject({
+      status: 'BAD_REQUEST',
+    });
+  });
+
   it('never blocks a change that turns nothing off', async () => {
     loginMethods({ local: false, plex: false, oidc: false });
     queueSelects([{ password: false, plex: false, oidc: false }]);
     await expect(assertOwnerKeepsALoginMethod({ local: true })).resolves.toBeUndefined();
+  });
+});
+
+describe('SERVER_ACCOUNT_SIGN_IN_TYPES', () => {
+  it('is every type whose members sign in through their own server account', () => {
+    expect(SERVER_ACCOUNT_SIGN_IN_TYPES).toEqual(
+      SERVER_TYPES.filter((type) =>
+        ['serverPassword', 'siloPairing'].includes(SERVER_PROFILES[type].memberSignIn)
+      )
+    );
+    expect(SERVER_ACCOUNT_SIGN_IN_TYPES).toContain('silo');
   });
 });
 

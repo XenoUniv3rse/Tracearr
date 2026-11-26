@@ -8,6 +8,7 @@ import {
   resolutionDisplayName,
   type ResolutionLabel,
 } from './resolution.js';
+import type { ServerType } from './serverTypes.js';
 
 export { IDENTITY_AWARE_CONDITION_FIELDS } from './automations/conditions.js';
 
@@ -20,6 +21,7 @@ export const LOGIN_ACCESS = ['default', 'allow', 'block'] as const;
 export const SIGN_IN_ERROR_CODES = {
   refused: 'MEMBER_LOGIN_REFUSED',
   notPermitted: 'MEMBER_NOT_PERMITTED',
+  signInExpired: 'SIGN_IN_EXPIRED',
 } as const;
 
 export const SEVERITY_LEVELS = {
@@ -47,6 +49,7 @@ export const WS_EVENTS = {
   IMPORT_PROGRESS: 'import:progress',
   IMPORT_JELLYSTAT_PROGRESS: 'import:jellystat:progress',
   IMPORT_PLAYBACK_REPORTING_PROGRESS: 'import:playbackreporting:progress',
+  IMPORT_SERVER_HISTORY_PROGRESS: 'import:server-history:progress',
   MAINTENANCE_PROGRESS: 'maintenance:progress',
   /** Library sync progress updates */
   LIBRARY_SYNC_PROGRESS: 'library:sync:progress',
@@ -134,6 +137,9 @@ export const REDIS_KEYS = {
     `${_redisPrefix}tracearr:servers:${serverId}:stats:samples`,
   DOWNLOAD_CURSOR: (serverId: string) =>
     `${_redisPrefix}tracearr:servers:${serverId}:downloads:cursor`,
+  // The newest ended_at a server's last clean history import read; the next one reads from an hour before it
+  SERVER_HISTORY_CURSOR: (serverId: string) =>
+    `${_redisPrefix}tracearr:servers:${serverId}:history:cursor`,
   SYNC_CURSOR: (serverId: string) =>
     `${_redisPrefix}tracearr:servers:${serverId}:downloads:sync-cursor`,
   SYNC_RECORDED: (serverId: string) =>
@@ -261,6 +267,15 @@ export const REDIS_KEYS = {
     `${_redisPrefix}tracearr:library:sync:last:${serverId}:${libraryId}`,
   LIBRARY_SYNC_COUNT: (serverId: string, libraryId: string) =>
     `${_redisPrefix}tracearr:library:sync:count:${serverId}:${libraryId}`,
+  // tofa's change revision the last sync read up to; its incremental sync lists changes after it
+  LIBRARY_SYNC_REVISION: (serverId: string, libraryId: string) =>
+    `${_redisPrefix}tracearr:library:sync:revision:${serverId}:${libraryId}`,
+  // A library change arrived while a sync of the server ran; holds the delay of the sync it earns
+  LIBRARY_SYNC_CHANGED_DURING_RUN: (serverId: string) =>
+    `${_redisPrefix}tracearr:library:sync:changed-during-run:${serverId}`,
+  // A server was just added and its first sync is not queued yet
+  LIBRARY_FIRST_SYNC_OWED: (serverId: string) =>
+    `${_redisPrefix}tracearr:library:sync:first-sync-owed:${serverId}`,
   // Timestamp of the last completed full scan - the periodic full-scan safety
   // net is time-based so event-sync bursts can't drag it forward
   LIBRARY_SYNC_FULL_SCAN_AT: (serverId: string, libraryId: string) =>
@@ -302,7 +317,10 @@ export const REDIS_KEYS = {
   // Auth tokens
   PLEX_TEMP_TOKEN: (token: string) => `${_redisPrefix}tracearr:plex_temp:${token}`,
   PLEX_PIN: (handle: string) => `${_redisPrefix}tracearr:plex_pin:${handle}`,
+  TOFA_DEVICE: (handle: string) => `${_redisPrefix}tracearr:tofa_device:${handle}`,
+  TOFA_TEMP: (token: string) => `${_redisPrefix}tracearr:tofa_temp:${token}`,
   QUICK_CONNECT: (handle: string) => `${_redisPrefix}tracearr:quick_connect:${handle}`,
+  SILO_PAIRING: (handle: string) => `${_redisPrefix}tracearr:silo_pairing:${handle}`,
   LOGIN_FAILURES: (serverId: string, username: string) =>
     `${_redisPrefix}tracearr:login_failures:${serverId}:${username}`,
   MOBILE_REFRESH_TOKEN: (hash: string) => `${_redisPrefix}tracearr:mobile_refresh:${hash}`,
@@ -315,6 +333,9 @@ export const REDIS_KEYS = {
   // Distributed locks
   get HEAVY_OPS_LOCK() {
     return `${_redisPrefix}tracearr:heavy-ops:lock`;
+  },
+  get HEAVY_OPS_IMPORT_WAITING() {
+    return `${_redisPrefix}tracearr:heavy-ops:import-waiting`;
   },
   SESSION_LOCK: (serverId: string, sessionKey: string) =>
     `${_redisPrefix}session:lock:${serverId}:${sessionKey}`,
@@ -341,7 +362,7 @@ export const REDIS_KEYS = {
   },
   // Filter options caching
   FILTER_OPTIONS: (userId: string, scopeHash: string) =>
-    `${_redisPrefix}tracearr:filter-options:v2:${userId}:${scopeHash}`,
+    `${_redisPrefix}tracearr:filter-options:v3:${userId}:${scopeHash}`,
   // History totals for one filter set
   HISTORY_AGGREGATES: (scopeHash: string) =>
     `${_redisPrefix}tracearr:history-aggregates:v2:${scopeHash}`,
@@ -874,24 +895,31 @@ export function formatAudioChannels(channels: number | null | undefined): string
 
 // Server color palette (40-60% HSL lightness, visible on both dark and light backgrounds)
 export const SERVER_COLOR_PALETTE = [
-  { hex: '#F4A825', label: 'Gold' }, // Plex brand
-  { hex: '#895FDD', label: 'Purple' }, // Jellyfin brand
-  { hex: '#39C668', label: 'Green' }, // Emby brand
+  { hex: '#D89012', label: 'Gold' }, // Plex brand
+  { hex: '#9D60C4', label: 'Purple' }, // Jellyfin brand
+  { hex: '#19B361', label: 'Green' }, // Emby brand
   { hex: '#3B82F6', label: 'Blue' },
   { hex: '#EF4444', label: 'Red' },
-  { hex: '#14B8A6', label: 'Teal' },
+  { hex: '#1ACEB7', label: 'Teal' }, // tofa brand
+  { hex: '#0331EA', label: 'Indigo' }, // Silo brand
 ] as const;
 
-export const SERVER_TYPE_BRAND_COLORS: Record<string, string> = {
-  plex: '#F4A825',
-  jellyfin: '#895FDD',
-  emby: '#39C668',
+// The dominant color of each server's logo; Emby's green is lifted to 40% lightness to fit the palette
+export const SERVER_TYPE_BRAND_COLORS: Record<ServerType, string> = {
+  plex: '#D89012',
+  jellyfin: '#9D60C4',
+  emby: '#19B361',
+  tofa: '#1ACEB7',
+  silo: '#0331EA',
 };
 
 /** Pick best color for a server given its type and colors already used by other servers */
-export function pickServerColor(type: string, usedColors: (string | null | undefined)[]): string {
-  const used = new Set(usedColors.filter(Boolean).map((c) => c!.toLowerCase()));
-  const brand = SERVER_TYPE_BRAND_COLORS[type] ?? '#3B82F6';
+export function pickServerColor(
+  type: ServerType,
+  usedColors: (string | null | undefined)[]
+): string {
+  const used = new Set(usedColors.flatMap((c) => (c ? [c.toLowerCase()] : [])));
+  const brand = SERVER_TYPE_BRAND_COLORS[type];
   if (!used.has(brand.toLowerCase())) return brand;
   for (const preset of SERVER_COLOR_PALETTE) {
     if (!used.has(preset.hex.toLowerCase())) return preset.hex;
@@ -922,8 +950,9 @@ export const SERVER_STATS_CONFIG = {
   // Charts hold their right edge this far behind real time so the newest
   // region is always populated. Sized to the slowest source, the 6s plugin.
   NOW_DELAY_SECONDS: 6,
-  // Memory cap, not a window - charts bound themselves by time
-  MAX_POINTS: 32,
+  // Memory cap, not a window - charts bound themselves by time. Holds the whole
+  // window at the fastest source, tofa's 2s samples.
+  MAX_POINTS: 80,
   // Break the line rather than bridge dead air: 3 Plex samples, 2 plugin ones
   GAP_BREAK_SECONDS: 15,
 } as const;

@@ -8,10 +8,12 @@
 import {
   isPlacedLocal,
   LOCAL_NETWORK_COUNTRY,
+  SERVER_PROFILES,
   SESSION_WRITE_RETRY,
   TIME_MS,
   type ActiveSession,
   type EngineAutomation,
+  type NonMainProfile,
   type Session,
   type StreamDetailFields,
   type ServerType,
@@ -29,6 +31,7 @@ import {
 } from '../../services/automations/events/producers.js';
 import type { ActionResult } from '../../services/automations/executors/index.js';
 import { getWatchedThreshold } from '../../services/settings.js';
+import { serverWatchedThreshold } from '../../services/mediaServer/byServerType.js';
 import {
   resolveSessionGeo,
   type SessionGeo,
@@ -44,7 +47,7 @@ import {
   shouldRecordSession,
 } from './stateTracker.js';
 import type { DbTx } from '../../services/automations/events/types.js';
-import type { SessionIdentity as MediaItemIdentity } from './database.js';
+import { getCachedServers, type SessionIdentity as MediaItemIdentity } from './database.js';
 import type {
   CompositeSessionIdentity,
   MediaChangeInput,
@@ -128,6 +131,9 @@ export interface BuildActiveSessionInput {
     totalDurationMs: number;
     progressMs: number;
     serverVersionKey?: string | null;
+    profileName?: string | null;
+    profileId: string | null;
+    nonMainProfile?: NonMainProfile;
     ipAddress: string;
     playerName: string;
     deviceId: string;
@@ -200,8 +206,8 @@ export function buildActiveSession(input: BuildActiveSessionInput): ActiveSessio
     mediaType: processed.mediaType,
     mediaTitle: processed.mediaTitle,
     grandparentTitle: processed.grandparentTitle || null,
-    seasonNumber: processed.mediaType === 'episode' ? processed.seasonNumber : null,
-    episodeNumber: processed.mediaType === 'episode' ? processed.episodeNumber : null,
+    seasonNumber: processed.seasonNumber,
+    episodeNumber: processed.episodeNumber,
     year: processed.year || null,
     thumbPath: processed.thumbPath || null,
     ratingKey: processed.ratingKey || null,
@@ -252,6 +258,9 @@ export function buildActiveSession(input: BuildActiveSessionInput): ActiveSessio
     geoAsnNumber: geo.asnNumber,
     geoAsnOrganization: geo.asnOrganization,
     isLocal: geo.isLocal,
+    profileId: processed.profileId,
+    profileName: processed.profileName ?? null,
+    nonMainProfile: processed.nonMainProfile,
     playerName: processed.playerName,
     deviceId: processed.deviceId || null,
     product: processed.product || null,
@@ -283,7 +292,7 @@ export function buildActiveSession(input: BuildActiveSessionInput): ActiveSessio
     server: { id: server.id, name: server.name, type: server.type },
 
     // Termination capability - Plex requires Session.id, some clients (like Plexamp) don't provide it
-    canTerminate: canTerminate(server.type, processed.plexSessionId),
+    canTerminate: canTerminate(server.type, processed),
   };
 }
 
@@ -313,8 +322,8 @@ export function buildPendingActiveSession(pendingData: PendingSessionData): Acti
     mediaType: processed.mediaType,
     mediaTitle: processed.mediaTitle,
     grandparentTitle: processed.grandparentTitle || null,
-    seasonNumber: processed.mediaType === 'episode' ? processed.seasonNumber : null,
-    episodeNumber: processed.mediaType === 'episode' ? processed.episodeNumber : null,
+    seasonNumber: processed.seasonNumber,
+    episodeNumber: processed.episodeNumber,
     year: processed.year || null,
     thumbPath: processed.thumbPath || null,
     ratingKey: processed.ratingKey || null,
@@ -361,6 +370,9 @@ export function buildPendingActiveSession(pendingData: PendingSessionData): Acti
     geoAsnNumber: geo.asnNumber,
     geoAsnOrganization: geo.asnOrganization,
     isLocal: withLocalFlag(geo, processed.ipAddress).isLocal,
+    profileId: processed.profileId,
+    profileName: processed.profileName ?? null,
+    nonMainProfile: processed.nonMainProfile,
     playerName: processed.playerName,
     deviceId: processed.deviceId || null,
     product: processed.product || null,
@@ -397,7 +409,7 @@ export function buildPendingActiveSession(pendingData: PendingSessionData): Acti
     server: { id: server.id, name: server.name, type: server.type },
 
     // Termination capability
-    canTerminate: canTerminate(server.type, processed.plexSessionId),
+    canTerminate: canTerminate(server.type, processed),
 
     // Unconfirmed; excludeUncountableSessions drops this from rule evaluation
     pending: true,
@@ -410,7 +422,8 @@ export function buildPendingActiveSession(pendingData: PendingSessionData): Acti
 
 /**
  * Find an active (not stopped) session by SessionIdentity.
- * When ratingKey is provided and non-null, validates the session has matching ratingKey.
+ * When ratingKey is given, validates the session has matching ratingKey. An empty one is a read
+ * that did not describe its media, which says nothing about which item the open row plays.
  */
 export async function findActiveSession(
   identity: SessionIdentity
@@ -427,8 +440,7 @@ export async function findActiveSession(
     gte(sessions.startedAt, chunkBound),
   ];
 
-  // Add ratingKey validation if provided and non-null
-  if (ratingKey != null) {
+  if (ratingKey) {
     conditions.push(eq(sessions.ratingKey, ratingKey));
   }
 
@@ -691,6 +703,13 @@ export async function createSessionWithRulesAtomic(
 
   let referenceId: string | null = null;
   let qualityChange: QualityChangeResult | null = null;
+  const { profileId } = processed;
+  // Each profile of an account keeps its own chains; on other servers every profile_id is null
+  const sameProfile = SERVER_PROFILES[server.type].hasProfiles
+    ? profileId
+      ? eq(sessions.profileId, profileId)
+      : isNull(sessions.profileId)
+    : undefined;
 
   // STEP 1: Check for quality change (active session with same user+device+ratingKey)
   if (processed.ratingKey) {
@@ -709,6 +728,7 @@ export async function createSessionWithRulesAtomic(
           eq(sessions.serverUserId, serverUser.id),
           eq(sessions.ratingKey, processed.ratingKey),
           deviceCondition,
+          sameProfile,
           isNull(sessions.stoppedAt),
           gte(sessions.startedAt, chunkBound)
         )
@@ -776,6 +796,7 @@ export async function createSessionWithRulesAtomic(
         and(
           eq(sessions.serverUserId, serverUser.id),
           eq(sessions.ratingKey, processed.ratingKey),
+          sameProfile,
           gte(sessions.stoppedAt, oneDayAgo),
           gte(sessions.startedAt, chunkBound),
           eq(sessions.watched, false)
@@ -851,8 +872,8 @@ export async function createSessionWithRulesAtomic(
               mediaType: processed.mediaType,
               mediaTitle: processed.mediaTitle,
               grandparentTitle: processed.grandparentTitle || null,
-              seasonNumber: processed.mediaType === 'episode' ? processed.seasonNumber : null,
-              episodeNumber: processed.mediaType === 'episode' ? processed.episodeNumber : null,
+              seasonNumber: processed.seasonNumber,
+              episodeNumber: processed.episodeNumber,
               year: processed.year || null,
               thumbPath: processed.thumbPath || null,
               startedAt: new Date(),
@@ -875,6 +896,8 @@ export async function createSessionWithRulesAtomic(
               geoAsnNumber: geo.asnNumber,
               geoAsnOrganization: geo.asnOrganization,
               isLocal: geo.isLocal,
+              profileId,
+              profileName: processed.profileName ?? null,
               playerName: processed.playerName,
               deviceId: processed.deviceId || null,
               product: processed.product || null,
@@ -920,7 +943,7 @@ export async function createSessionWithRulesAtomic(
             })
             .where(eq(users.id, serverUser.userId));
 
-          const session = toRuleSession(inserted);
+          const session = toRuleSession(inserted, { nonMainProfile: processed.nonMainProfile });
           const ruleServer = { id: server.id, name: server.name, type: server.type };
           const inputs = {
             activeAutomations,
@@ -1118,6 +1141,26 @@ export async function confirmAndPersistSession(
 // ============================================================================
 
 /**
+ * The watched threshold of the server the session played on, so every stop path reads one rule.
+ * The server list is the poller's short cache; when it cannot be read the stop falls back to
+ * Tracearr's setting, as before the server's rule existed, and still reaches its retry loop.
+ */
+async function stopWatchedThreshold(session: typeof sessions.$inferSelect): Promise<number> {
+  let server: { type: ServerType; watchedRulePercent: number | null } | undefined;
+  try {
+    server = (await getCachedServers()).find((row) => row.id === session.serverId);
+  } catch (error) {
+    console.error(
+      `[SessionLifecycle] Could not read the server of session ${session.id} for its watched rule:`,
+      error
+    );
+  }
+  return server
+    ? serverWatchedThreshold(server, session.mediaType)
+    : getWatchedThreshold(session.mediaType);
+}
+
+/**
  * Stop a session atomically. Returns wasUpdated=false if already stopped.
  * Implements bounded retry logic for transient DB failures.
  */
@@ -1150,7 +1193,7 @@ export async function stopSessionAtomic(input: SessionStopInput): Promise<Sessio
         durationMs,
         session.progressMs,
         session.totalDurationMs,
-        await getWatchedThreshold(session.mediaType)
+        await stopWatchedThreshold(session)
       );
 
   const shortSession = !shouldRecordSession(durationMs);

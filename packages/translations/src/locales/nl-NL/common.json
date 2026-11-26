@@ -17,6 +17,7 @@
     "signOut": "Afmelden",
     "continue": "Doorgaan",
     "back": "Terug",
+    "skip": "",
     "next": "Volgende",
     "acknowledge": "Bevestigen",
     "dismiss": "Negeren",
@@ -161,7 +162,10 @@
     "viewers": "",
     "watchHours": "",
     "completion": "",
-    "serverLegend": ""
+    "serverLegend": "",
+    "profile": "",
+    "profiles": "",
+    "profileRemoved": ""
   },
   "search": {
     "searchUsers": "Gebruikers zoeken...",
