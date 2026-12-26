@@ -161,6 +161,11 @@ import {
 } from './services/notifications/destinationsMigration.js';
 import { initKillQueue, startKillWorker, shutdownKillQueue } from './jobs/killQueue.js';
 import {
+  initMediaAnnounceQueue,
+  startMediaAnnounceWorker,
+  shutdownMediaAnnounceQueue,
+} from './jobs/mediaAnnounceQueue.js';
+import {
   initImportQueue,
   startImportWorker,
   shutdownImportQueue,
@@ -172,6 +177,7 @@ import {
   shutdownMaintenanceQueue,
   enqueueServerLocationSyncIfBehind,
   enqueueImportedLinkRepairIfBehind,
+  enqueueLibraryHistoryTrimIfNeeded,
   seedSnapshotsNormalizedAt,
 } from './jobs/maintenanceQueue.js';
 import {
@@ -239,6 +245,7 @@ import { reconcileDeviceMutes } from './services/pushDelivery.js';
 import { initPushRateLimiter } from './services/pushRateLimiter.js';
 import { initializeV2Rules } from './services/automations/v2Integration.js';
 import { rehydratePauseWakes, stopPauseWakes } from './services/automations/wakes/pauseWakes.js';
+import { rehydratePlayWakes, stopPlayWakes } from './services/automations/wakes/playWakes.js';
 import { processPushReceipts, pushNotificationService } from './services/pushNotification.js';
 import { cleanupMobileTokens } from './jobs/cleanupMobileTokens.js';
 import { db, checkDatabaseConnection } from './db/client.js';
@@ -684,6 +691,7 @@ async function buildApp() {
     stopPoller();
     stopSSEProcessor();
     stopPauseWakes();
+    stopPlayWakes();
     stopPluginUpdateChecker();
     stopServerUpdateChecker();
     await sseManager.stop();
@@ -973,6 +981,7 @@ async function initializeServices(app: FastifyInstance) {
   try {
     initNotificationQueue(redisUrl);
     initKillQueue(redisUrl);
+    initMediaAnnounceQueue(redisUrl);
   } catch (err) {
     app.log.error({ err }, 'Failed to initialize notification queue');
   }
@@ -1059,6 +1068,9 @@ async function initializeServices(app: FastifyInstance) {
   void enqueueImportedLinkRepairIfBehind().catch((err: unknown) => {
     app.log.error({ err }, 'Failed to check for a pending imported link repair');
   });
+  void enqueueLibraryHistoryTrimIfNeeded().catch((err: unknown) => {
+    app.log.error({ err }, 'Failed to check for library history before 2015');
+  });
 
   // Size the pg pool from the server's real max_connections and the live
   // instance count (no-op when DATABASE_POOL_MAX is set explicitly)
@@ -1071,6 +1083,7 @@ async function initializeServices(app: FastifyInstance) {
   try {
     startNotificationWorker();
     startKillWorker();
+    startMediaAnnounceWorker();
     pushReceiptInterval = setInterval(
       () => {
         processPushReceipts().catch((err: unknown) => {
@@ -1331,6 +1344,7 @@ async function shutdownQueues(app: FastifyInstance): Promise<void> {
   await Promise.all([
     shutdownNotificationQueue(),
     shutdownKillQueue(),
+    shutdownMediaAnnounceQueue(),
     shutdownImportQueue(),
     shutdownMaintenanceQueue(),
     shutdownLibrarySyncQueue(),
@@ -1515,6 +1529,12 @@ async function initializePostListen(app: FastifyInstance) {
       app.log.error({ err }, 'Failed to rehydrate pause wakes');
     }
 
+    try {
+      await rehydratePlayWakes();
+    } catch (err) {
+      app.log.error({ err }, 'Failed to rehydrate play wakes');
+    }
+
     // One bounded pass per leadership term; nothing else sweeps these rows.
     void backfillMissingServerIdentifiers(app.log)
       .then((filled) => {
@@ -1529,6 +1549,7 @@ async function initializePostListen(app: FastifyInstance) {
     stopPoller();
     stopSSEProcessor();
     stopPauseWakes();
+    stopPlayWakes();
     stopPluginUpdateChecker();
     stopServerUpdateChecker();
     await sseManager.stop();
@@ -1693,6 +1714,7 @@ async function start() {
         stopSSEProcessor();
         closeAllPublicEventConnections('maintenance');
         stopPauseWakes();
+        stopPlayWakes();
         stopPluginUpdateChecker();
         void sseManager
           .stop()

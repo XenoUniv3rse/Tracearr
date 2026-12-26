@@ -1,9 +1,10 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { TRIGGERS, type TriggerType, type ViolationWithDetails } from '@tracearr/shared';
 import { createMockActiveSession } from '../../../test/fixtures.js';
+import { mediaHeadline } from '../formatters/media.js';
 import { PayloadBuilders, toNotificationPayload } from '../types.js';
 import type { NotificationEvent } from '../events.js';
-import { KIDS, kidsSession } from './fixtures.js';
+import { KIDS, kidsSession, mergedEpisodes } from './fixtures.js';
 
 const system = { kind: 'system' } as const;
 
@@ -99,13 +100,13 @@ describe('toNotificationPayload', () => {
         { type: 'server_down', payload: { serverName: 'Plex', serverId: 's1' } },
         system
       )
-    ).toEqual(PayloadBuilders.fromServerDown('Plex'));
+    ).toEqual(PayloadBuilders.fromServerDown({ serverName: 'Plex', serverId: 's1' }));
     expect(
       toNotificationPayload(
         { type: 'server_up', payload: { serverName: 'Plex', serverId: 's1' } },
         system
       )
-    ).toEqual(PayloadBuilders.fromServerUp('Plex'));
+    ).toEqual(PayloadBuilders.fromServerUp({ serverName: 'Plex', serverId: 's1' }));
     expect(
       toNotificationPayload({ type: 'plugin_update_available', payload: pluginPayload }, system)
     ).toEqual(
@@ -184,6 +185,7 @@ describe('toNotificationPayload with an automation source', () => {
     expect(payload.message).toBe('Living Room (jellyfin) is gone');
     expect(payload.context).toEqual({
       type: 'server_down',
+      serverId: 's1',
       serverName: 'Living Room',
       serverType: 'jellyfin',
     });
@@ -622,6 +624,19 @@ describe('media events', () => {
   });
 });
 
+describe('a merged batch of episodes', () => {
+  it('renders the batch, not its first episode, into the media variables', () => {
+    const added = (body: string) =>
+      toNotificationPayload({ type: 'media_added', payload: mergedEpisodes }, automation({ body }))
+        .message;
+
+    expect(added('{{media.episode}}|{{media.episodeCount}}|{{media.title}}|{{media.type}}')).toBe(
+      '5-10|6|Season 0|episode'
+    );
+    expect(added('{{media.name}}')).toBe(mediaHeadline(mergedEpisodes));
+  });
+});
+
 describe('variables per trigger', () => {
   const stream = createMockActiveSession({
     mediaType: 'episode',
@@ -754,6 +769,7 @@ describe('variables per trigger', () => {
     'session.transcode_changed': ['session_started', 'violation'],
     'session.paused': ['session_started', 'violation'],
     'session.held_for': ['violation'],
+    'session.played_for': ['violation'],
     'session.watched': ['session_started', 'violation'],
     'account.inactive_for': ['violation'],
     'account.new_device': ['new_device'],

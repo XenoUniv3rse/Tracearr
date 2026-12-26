@@ -40,6 +40,7 @@ import type {
   MyStats,
   MyTopTitlesResponse,
   PlayStats,
+  SeriesMeta,
   DayOfWeekStats,
   HourOfDayStats,
   LocationPeopleResponse,
@@ -111,6 +112,9 @@ import type {
   TranscodeHotspotsResponse,
   DailyBandwidthResponse,
   BandwidthSummary,
+  BandwidthPeakResponse,
+  BandwidthPeakStreams,
+  ConcurrentStreamsPoint,
   // Library statistics types
   LibraryStatsResponse,
   LibraryGrowthResponse,
@@ -1405,13 +1409,13 @@ class ApiClient {
       params.set('page', String(page));
       return this.request<DownloadsStats>(`/stats/downloads?${params.toString()}`);
     },
-    plays: async (timeRange?: StatsTimeRange, serverIds?: string[], groupBy?: PlaysGroupBy) => {
-      const params = this.buildStatsParamsMulti(timeRange ?? { period: 'week' }, serverIds);
-      if (groupBy) params.set('groupBy', groupBy);
-      const response = await this.request<{ data: PlayStats[] }>(
+    playsSeries: (timeRange: StatsTimeRange, serverIds: string[] | undefined) => {
+      const params = this.buildStatsParamsMulti(timeRange, serverIds);
+      params.set('groupBy', 'mediaType');
+      params.set('buckets', 'range');
+      return this.request<{ data: PlayStats[]; meta: SeriesMeta }>(
         `/stats/plays?${params.toString()}`
       );
-      return response.data;
     },
     locations: async (params?: LocationFilterParams) => {
       const query = locationSearchParams(params).toString();
@@ -1501,19 +1505,11 @@ class ApiClient {
       }>(`/stats/top-content?${params.toString()}`);
       return response;
     },
-    concurrent: async (timeRange?: StatsTimeRange, serverIds?: string[]) => {
+    concurrent: (timeRange?: StatsTimeRange, serverIds?: string[]) => {
       const params = this.buildStatsParamsMulti(timeRange ?? { period: 'month' }, serverIds);
-      const response = await this.request<{
-        data: {
-          hour: string;
-          total: number;
-          direct: number;
-          directStream: number;
-          transcode: number;
-          audioTranscode: number;
-        }[];
-      }>(`/stats/concurrent?${params.toString()}`);
-      return response.data;
+      return this.request<{ data: ConcurrentStreamsPoint[]; meta: SeriesMeta }>(
+        `/stats/concurrent?${params.toString()}`
+      );
     },
     engagement: async (
       timeRange?: StatsTimeRange,
@@ -1589,6 +1585,18 @@ class ApiClient {
     bandwidthSummary: async (timeRange?: StatsTimeRange, serverIds?: string[]) => {
       const params = this.buildStatsParamsMulti(timeRange ?? { period: 'month' }, serverIds);
       return this.request<BandwidthSummary>(`/stats/bandwidth/summary?${params.toString()}`);
+    },
+    bandwidthPeak: async (
+      timeRange: StatsTimeRange,
+      serverIds: string[],
+      streams: BandwidthPeakStreams
+    ) => {
+      const params = this.buildStatsParamsMulti(timeRange, serverIds);
+      params.set('streams', streams);
+      const response = await this.request<{ data: BandwidthPeakResponse }>(
+        `/stats/bandwidth/peak?${params.toString()}`
+      );
+      return response.data;
     },
   };
 
@@ -1834,16 +1842,14 @@ class ApiClient {
       params.set('pageSize', String(pageSize));
       return this.request<TopShowsResponse>(`/library/top-shows?${params.toString()}`);
     },
-    codecs: (serverId?: string, libraryId?: string) => {
+    codecs: (serverId?: string) => {
       const params = new URLSearchParams();
       if (serverId) params.set('serverId', serverId);
-      if (libraryId) params.set('libraryId', libraryId);
       return this.request<LibraryCodecsResponse>(`/library/codecs?${params.toString()}`);
     },
-    resolution: (serverId?: string, libraryId?: string) => {
+    resolution: (serverId?: string) => {
       const params = new URLSearchParams();
       if (serverId) params.set('serverId', serverId);
-      if (libraryId) params.set('libraryId', libraryId);
       return this.request<LibraryResolutionResponse>(`/library/resolution?${params.toString()}`);
     },
     status: (serverIds: string[]) => {

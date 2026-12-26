@@ -151,7 +151,8 @@
     "resources": {
       "system": "Système",
       "perServer": "par serveur",
-      "average": "Moy:"
+      "average": "Moy:",
+      "total": ""
     },
     "unknownLocation": "Localisation inconnue",
     "unknownQuality": "Qualité inconnue",
@@ -798,6 +799,9 @@
   },
   "activity": {
     "playsOverTime": "Lectures au fil du temps",
+    "hoursOverTime": "",
+    "totalHours": "",
+    "perPlay": "",
     "concurrentStreams": "Flux simultanés",
     "engagementBreakdown": "Répartition des engagements",
     "howUsersEngage": "Comment les utilisateurs interagissent avec le contenu",
@@ -1277,10 +1281,19 @@
         "current": "cette fois",
         "total": "au total"
       },
+      "playedFor": {
+        "prefix": "",
+        "unit": "",
+        "pauseResets": ""
+      },
       "inactiveFor": {
         "prefix": "Un compte a été inactif pendant",
         "daysLabel": "Jours",
         "unit": "jours"
+      },
+      "mediaAdded": {
+        "prefix": "",
+        "unit": ""
       },
       "rows": {
         "toggle": "Inclure {{name}}",
@@ -1378,12 +1391,16 @@
         "sessionPaused": "un flux est mis en pause",
         "sessionHeldFor": "un flux a été mis en pause depuis {{duration}}",
         "sessionHeldForTotal": "un flux a été mis en pause pendant {{duration}} au total",
+        "sessionPlayedFor": "",
+        "sessionPlayedForReset": "",
         "sessionWatched": "",
         "accountInactiveFor": "un compte est inactif depuis {{duration}}",
         "accountNewDevice": "un compte lance une lecture depuis un nouvel appareil",
         "accountTrustChanged": "changement de score de confiance d'un compte",
         "accountMediaDownloaded": "",
         "mediaAdded": "média ajouté",
+        "mediaAddedNoWait": "",
+        "mediaAddedWait": "",
         "mediaUpgraded": "média mis à jour",
         "serverDown": "un serveur est en panne",
         "serverUp": "un serveur est de retour",
@@ -2014,6 +2031,11 @@
         "description": "",
         "keywords": ""
       },
+      "stop-continuous-play": {
+        "name": "",
+        "description": "",
+        "keywords": ""
+      },
       "media-added": {
         "name": "",
         "description": "",
@@ -2144,6 +2166,11 @@
           "synonyms": ""
         },
         "sessionHeldFor": {
+          "label": "",
+          "description": "",
+          "synonyms": ""
+        },
+        "sessionPlayedFor": {
           "label": "",
           "description": "",
           "synonyms": ""
@@ -2531,7 +2558,16 @@
     "dailyUsageDesc": "Débit moyen et nombre de sessions au fil du temps",
     "noData": "Aucune donnée de bande passante disponible",
     "topPeopleTitle": "",
-    "topPeopleCaption": ""
+    "topPeopleCaption": "",
+    "peakCombined": "",
+    "peakCombinedDesc": "",
+    "hoursByBitrate": "",
+    "streamScope": "",
+    "remoteStreams": "",
+    "allStreams": "",
+    "shareOfStreaming": "",
+    "bandRange": "",
+    "streamsAtPeak_other": ""
   },
   "statsUsers": {
     "noActivity": "Pas encore d'activité",
